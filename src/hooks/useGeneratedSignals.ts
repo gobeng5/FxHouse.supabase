@@ -44,6 +44,8 @@ export interface GeneratedSignal {
   outcome: 'pending' | 'won' | 'lost' | 'breakeven' | 'cancelled' | null;
   actual_exit_price: number | null;
   actual_pnl_pips: number | null;
+  r_multiple?: number | null;
+  duration_minutes?: number | null;
   notes: string | null;
   /** How the outcome was decided: 'wick' = 1H OHLC path replay, 'tick' = live price compare */
   resolution_method?: 'tick' | 'wick' | null;
@@ -322,8 +324,12 @@ export const useGeneratedSignals = () => {
   }, [user, calculateStats]);
 
   // R made, as the engine stores it: P&L pips over the entry-to-stop distance.
-  const rMultipleOf = (signal: GeneratedSignal, pnlPips: number): number => {
-    const riskPips = Math.abs(signal.entry_price - signal.stop_loss) / pipSize(signal.instrument);
+  const rMultipleOf = (
+    signal: GeneratedSignal,
+    pnlPips: number,
+    effectiveEntry: number = signal.effective_entry ?? signal.entry_price
+  ): number => {
+    const riskPips = Math.abs(effectiveEntry - signal.stop_loss) / pipSize(signal.instrument);
     return riskPips > 0 ? pnlPips / riskPips : 0;
   };
 
@@ -338,7 +344,7 @@ export const useGeneratedSignals = () => {
     replay?: { resolvedAtEpoch: number | null; rMultiple: number; generatedAt: string }
   ): Promise<boolean> => {
     try {
-      const closedAt = replay?.resolvedAtEpoch ? new Date(replay.resolvedAtEpoch * 1000) : new Date();
+      const closedAt = replay?.resolvedAtEpoch != null ? new Date(replay.resolvedAtEpoch * 1000) : new Date();
       const { error } = await supabase
         .from('generated_signals')
         .update({
@@ -363,7 +369,22 @@ export const useGeneratedSignals = () => {
       setSignals(prev => {
         const next = prev.map(s =>
           s.id === signalId
-            ? { ...s, outcome, actual_exit_price: actualExitPrice || null, actual_pnl_pips: actualPnlPips || null, notes: notes || null, resolution_method: resolutionMethod ?? null, closed_at: new Date().toISOString() }
+            ? {
+                ...s,
+                outcome,
+                actual_exit_price: actualExitPrice ?? null,
+                actual_pnl_pips: actualPnlPips ?? null,
+                notes: notes ?? null,
+                resolution_method: resolutionMethod ?? null,
+                closed_at: closedAt.toISOString(),
+                ...(replay ? {
+                  r_multiple: Number(replay.rMultiple.toFixed(2)),
+                  duration_minutes: Math.max(
+                    0,
+                    Math.round((closedAt.getTime() - new Date(replay.generatedAt).getTime()) / 60000)
+                  ),
+                } : {}),
+              }
             : s
         );
         setStats(calculateStats(next));
@@ -475,7 +496,7 @@ export const useGeneratedSignals = () => {
       // Preferred path: wick-based intrabar resolution over 1H OHLC so that
       // "which level was hit first" is decided by candle path, not by whichever
       // tick we happened to sample.
-      let result: { outcome: 'won' | 'lost' | null; exitPrice: number; pnlPips: number; resolvedAtEpoch: number | null } | null = null;
+      let result: { outcome: 'won' | 'lost' | null; exitPrice: number; pnlPips: number; effectiveEntry: number; resolvedAtEpoch: number | null } | null = null;
       let note = '';
       let resolutionMethod: 'tick' | 'wick' = 'tick';
 
@@ -509,7 +530,7 @@ export const useGeneratedSignals = () => {
               exitPrice: intrabar.exitPrice,
               // P&L measured from the realistic fill, not the theoretical entry.
               pnlPips: pipsBetween(signal.instrument, dir, intrabar.effectiveEntry, intrabar.exitPrice),
-              resolvedAtEpoch: intrabar.resolvedAtEpoch,
+              effectiveEntry: intrabar.effectiveEntry,
             };
             const when = intrabar.resolvedAtEpoch
               ? new Date(intrabar.resolvedAtEpoch * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' GMT'
@@ -541,7 +562,7 @@ export const useGeneratedSignals = () => {
           parseFloat(result.pnlPips.toFixed(1)),
           note,
           resolutionMethod,
-          { resolvedAtEpoch: result.resolvedAtEpoch, rMultiple: rMultipleOf(signal, result.pnlPips), generatedAt: signal.generated_at }
+          { resolvedAtEpoch: result.resolvedAtEpoch, rMultiple: rMultipleOf(signal, result.pnlPips, result.effectiveEntry), generatedAt: signal.generated_at }
         );
         
         if (success) {
@@ -634,7 +655,7 @@ export const useGeneratedSignals = () => {
           parseFloat(pnlPips.toFixed(1)),
           `Corrected by fill-gated 1H wick audit: ${intrabar.targetHit} was hit first (was recorded as ${signal.outcome})`,
           'wick',
-          { resolvedAtEpoch: intrabar.resolvedAtEpoch, rMultiple: rMultipleOf(signal, pnlPips), generatedAt: signal.generated_at }
+          { resolvedAtEpoch: intrabar.resolvedAtEpoch, rMultiple: rMultipleOf(signal, pnlPips, intrabar.effectiveEntry), generatedAt: signal.generated_at }
         );
         if (ok) corrected++;
       } catch (err) {
