@@ -2,7 +2,9 @@ import { useState, useMemo } from 'react';
 import { Header } from '@/components/Header';
 import { BrandedBackground } from '@/components/BrandedBackground';
 import { useGeneratedSignals, GeneratedSignal, SignalStats } from '@/hooks/useGeneratedSignals';
+import { useIsAdmin } from '@/hooks/useIsAdmin';
 import { useDerivAPI } from '@/hooks/useDerivAPI';
+import ShadowTestTracker from '@/components/ShadowTestTracker';
 import { toast } from 'sonner';
 import { useTelegramAlert } from '@/hooks/useTelegramAlert';
 import { Button } from '@/components/ui/button';
@@ -18,7 +20,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { 
   TrendingUp, TrendingDown, Minus, Trophy, XCircle, Clock, 
   BarChart3, Target, Filter, RefreshCw, Loader2, CheckCircle,
-  AlertCircle, Calendar, Zap, Send
+  AlertCircle, Calendar, Zap, Send, FlaskConical
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { ALL_INSTRUMENTS, TradingInstrument, getInstrumentDecimals } from '@/types/trading';
@@ -28,6 +30,7 @@ import { pipSize } from '@/lib/intrabarResolution';
 const SignalHistoryPage = () => {
   const { signals, stats, loading, updateSignalOutcome, refreshSignals, reconcileClosedOutcomes } = useGeneratedSignals();
   const { getCandles } = useDerivAPI();
+  const { user, isAdmin, loading: adminLoading } = useIsAdmin();
   const [auditing, setAuditing] = useState(false);
 
   const handleWickAudit = async () => {
@@ -206,6 +209,12 @@ const SignalHistoryPage = () => {
               <BarChart3 className="w-4 h-4" />
               Analytics
             </TabsTrigger>
+            {!adminLoading && isAdmin && (
+              <TabsTrigger value="shadow-tests" className="gap-2">
+                <FlaskConical className="w-4 h-4" />
+                Shadow Tests
+              </TabsTrigger>
+            )}
           </TabsList>
 
           <TabsContent value="signals" className="space-y-4">
@@ -307,6 +316,11 @@ const SignalHistoryPage = () => {
           <TabsContent value="analytics">
             <AnalyticsTab stats={stats} />
           </TabsContent>
+          {!adminLoading && isAdmin && user && (
+            <TabsContent value="shadow-tests">
+              <ShadowTestTracker userId={user.id} />
+            </TabsContent>
+          )}
         </Tabs>
 
         {/* Update Outcome Dialog */}
