@@ -19,16 +19,20 @@ import { calculateATR, calculateEMA, calculateRSI, calculateSMA } from './indica
 export const GEM_SETUP_TYPES = {
   GBPJPY_MOMENTUM: 'gem_gbpjpy_momentum',
   EURUSD_ZSCORE: 'gem_eurusd_zscore',
+  EURUSD_ZSCORE_M15_SHADOW: 'gem_eurusd_zscore_m15_shadow',
   BOOM1000_MOMENTUM: 'gem_boom1000_momentum',
   V75_INSIDEBAR: 'gem_v75_insidebar',
   V10_DONCHIAN: 'gem_v10_donchian',
   V10_STAR: 'gem_v10_star',
   BOOM1000_DONCHIAN: 'gem_boom1000_donchian',
   XAG_DONCHIAN: 'gem_xag_donchian',
+  XAG_DONCHIAN_STRUCTURE_CONFIRMATION: 'gem_xag_donchian_structure_confirmation',
   USDJPY_ZSCORE: 'gem_usdjpy_zscore',
   GBPUSD_ZSCORE: 'gem_gbpusd_zscore',
   XAU_ASIA_BREAKOUT: 'gem_xau_asia_breakout',
+  XAU_ASIA_BREAKOUT_VARIANT_B: 'gem_xau_asia_breakout_variant_b',
   V75_INSIDE_H1: 'gem_v75_inside_h1',
+  XAU_DONCHIAN: 'gem_xau_donchian',
 } as const;
 
 export interface GemParameter {
@@ -170,6 +174,156 @@ export function evaluateGbpJpyMomentum(h1Candles: CandleData[], nowEpoch: number
  * Entry: Z-Score(30) < -1.8 AND RSI < 40 (Long) / Z-Score > 1.8 AND RSI > 60 (Short)
  * Risk: SL = 1.0 * ATR(14), TP = 1.6 * ATR(14) (Reward:Risk = 1.60)
  */
+
+/**
+ * Research-compatible EUR/USD M15 Z-score calculations.
+ * These functions are isolated from the existing shared indicators.
+ */
+
+function calculateWilderSeries(values: number[], period: number): number[] {
+  const output: number[] = [];
+  if (values.length < period) return output;
+
+  let average = values.slice(0, period).reduce((sum, value) => sum + value, 0) / period;
+  output[period - 1] = average;
+
+  for (let i = period; i < values.length; i++) {
+    average = (average * (period - 1) + values[i]) / period;
+    output[i] = average;
+  }
+
+  return output;
+}
+
+function calculateResearchRSI(closes: number[], period = 14): number | null {
+  if (closes.length <= period) return null;
+
+  const changes = closes.slice(1).map((close, i) => close - closes[i]);
+  const gains = changes.map(change => Math.max(change, 0));
+  const losses = changes.map(change => Math.max(-change, 0));
+
+  let avgGain = gains.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  let avgLoss = losses.slice(0, period).reduce((a, b) => a + b, 0) / period;
+
+  for (let i = period; i < gains.length; i++) {
+    avgGain = (avgGain * (period - 1) + gains[i]) / period;
+    avgLoss = (avgLoss * (period - 1) + losses[i]) / period;
+  }
+
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+  const rs = avgGain / avgLoss;
+  return 100 - 100 / (1 + rs);
+}
+
+function calculateResearchATRSeries(candles: CandleData[], period = 14): number[] {
+  if (candles.length <= period) return [];
+
+  const trueRanges = candles.slice(1).map((candle, i) => {
+    const previousClose = candles[i].close;
+    return Math.max(
+      candle.high - candle.low,
+      Math.abs(candle.high - previousClose),
+      Math.abs(candle.low - previousClose),
+    );
+  });
+
+  const atrValues = calculateWilderSeries(trueRanges, period);
+  const aligned: number[] = [];
+  for (let i = 0; i < atrValues.length; i++) {
+    aligned[i + period] = atrValues[i];
+  }
+  return aligned;
+}
+
+function calculateResearchAtrPercentile(atrValues: number[], lookback = 100): number | null {
+  const currentIndex = atrValues.length - 1;
+  const current = atrValues[currentIndex];
+
+  if (!Number.isFinite(current) || currentIndex < lookback - 1) return null;
+
+  const window = atrValues.slice(currentIndex - lookback + 1, currentIndex + 1);
+  const less = window.filter(value => value < current).length;
+  const equal = window.filter(value => value === current).length;
+
+  // pandas rolling.rank(pct=True) uses average ranks for ties.
+  return ((less + (equal + 1) / 2) / lookback) * 100;
+}
+
+/**
+ * EUR/USD M15 Z-score shadow strategy.
+ * Research configuration: Z30 ±2.2, RSI14 35/65, H4 EMA50/200,
+ * ATR14 percentile >50 over 100 values, SL 1 ATR, TP 2 ATR.
+ */
+export function evaluateEurUsdZScoreM15Shadow(
+  h4Candles: CandleData[],
+  m15Candles: CandleData[],
+  nowEpoch: number,
+): SelectiveGemSetup | null {
+  const fifteen = closedOnly(m15Candles, M15_SECONDS, nowEpoch);
+  if (fifteen.length < 130) return null;
+
+  const triggerCandle = fifteen[fifteen.length - 1];
+  const triggerCloseEpoch = triggerCandle.epoch + M15_SECONDS;
+
+  // Match the research mapping: use the latest H4 candle completed
+  // by the M15 signal candle's closing timestamp.
+  const fourHour = closedOnly(h4Candles, H4_SECONDS, triggerCloseEpoch);
+  if (fourHour.length < 200) return null;
+
+  const h4Closes = fourHour.map(candle => candle.close);
+  const h4Bias = getEmaBias(h4Closes);
+  if (h4Bias === 0) return null;
+
+  const closes = fifteen.map(candle => candle.close);
+  const z = calculateZScore(closes, 30);
+  const rsi = calculateResearchRSI(closes, 14);
+  const atrSeries = calculateResearchATRSeries(fifteen, 14);
+  const atr = atrSeries[atrSeries.length - 1];
+  const atrPercentile = calculateResearchAtrPercentile(atrSeries, 100);
+
+  if (z === null || rsi === null || !Number.isFinite(atr) || atr <= 0 ||
+      atrPercentile === null) return null;
+
+  let direction: 'bullish' | 'bearish' | null = null;
+
+  if (z < -2.2 && Math.abs(z) < 3 && rsi < 35 &&
+      atrPercentile > 50 && h4Bias === 1) {
+    direction = 'bullish';
+  } else if (z > 2.2 && Math.abs(z) < 3 && rsi > 65 &&
+      atrPercentile > 50 && h4Bias === -1) {
+    direction = 'bearish';
+  }
+
+  if (!direction) return null;
+
+  const entry = triggerCandle.close;
+  const stopLoss = direction === 'bullish' ? entry - atr : entry + atr;
+  const takeProfit = direction === 'bullish' ? entry + 2 * atr : entry - 2 * atr;
+
+  return {
+    instrument: 'EUR/USD',
+    direction,
+    entry,
+    stopLoss,
+    takeProfit,
+    atr,
+    confidence: 65,
+    setupType: GEM_SETUP_TYPES.EURUSD_ZSCORE_M15_SHADOW,
+    tradeType: 'day',
+    triggerCloseEpoch,
+    pendingEntry: false,
+    reason: `SHADOW TEST ONLY. EUR/USD M15 Z-score strategy. Z=${z.toFixed(2)}, RSI=${rsi.toFixed(1)}, ATR percentile=${atrPercentile.toFixed(1)}. H4 EMA50/200 trend confirmed. SL 1 ATR, TP 2 ATR. Research verdict: insufficient evidence. Do not trade.`,
+    parameters: [
+      { label: 'Signal timeframe', value: 'M15', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Higher timeframe trend', value: 'H4 EMA50/200 aligned', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Z-score', value: `Z30 = ${z.toFixed(2)}, threshold ±2.2, absolute value below 3`, weight: 1, maxWeight: 1, contributing: true },
+      { label: 'RSI', value: `RSI14 = ${rsi.toFixed(1)}, threshold 35/65`, weight: 1, maxWeight: 1, contributing: true },
+      { label: 'ATR activity', value: `ATR14 percentile = ${atrPercentile.toFixed(1)}, rolling 100, above 50`, weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Risk geometry', value: 'SL 1 ATR, TP 2 ATR, 2:1 reward/risk', weight: 1, maxWeight: 1, contributing: true },
+    ],
+  };
+}
+
 export function evaluateEurUsdZScore(
   d1Candles: CandleData[],
   h1Candles: CandleData[],
@@ -601,6 +755,144 @@ export function evaluateXagDonchian(h4Candles: CandleData[], nowEpoch: number): 
   };
 }
 
+
+/**
+ * XAG/USD H4 Donchian Structure + Confirmation.
+ * Separate shadow-only research setup. The live XAG Donchian evaluator is unchanged.
+ */
+export function evaluateXagDonchianStructureConfirmation(
+  h4Candles: CandleData[],
+  nowEpoch: number
+): SelectiveGemSetup | null {
+  const h4 = closedOnly(h4Candles, H4_SECONDS, nowEpoch);
+  if (h4.length < 60) return null;
+
+  const confirmationIndex = h4.length - 1;
+  const breakoutIndex = confirmationIndex - 1;
+  const breakout = h4[breakoutIndex];
+  const confirmation = h4[confirmationIndex];
+
+  // Confirmation must be the immediately following H4 candle.
+  if (confirmation.epoch !== breakout.epoch + H4_SECONDS) return null;
+
+  const triggerCloseEpoch = confirmation.epoch + H4_SECONDS;
+
+  // Generate only during the first H1 after confirmation closes.
+  if (triggerCloseEpoch <= nowEpoch - H1_SECONDS) return null;
+
+  if (breakoutIndex < 22) return null;
+
+  // Original 20-candle Donchian boundary, excluding breakout candle.
+  let upper = -Infinity;
+  let lower = Infinity;
+
+  for (let k = 1; k <= 20; k++) {
+    upper = Math.max(upper, h4[breakoutIndex - k].high);
+    lower = Math.min(lower, h4[breakoutIndex - k].low);
+  }
+
+  const breakoutAtr = calculateATR(h4.slice(0, breakoutIndex + 1), 14);
+  if (breakoutAtr <= 0) return null;
+
+  const breakoutRange = breakout.high - breakout.low;
+  if (breakoutRange <= 0) return null;
+
+  const breakoutBody = Math.abs(breakout.close - breakout.open);
+  if (breakoutRange < 1.2 * breakoutAtr) return null;
+  if (breakoutBody / breakoutRange < 0.6) return null;
+
+  const bullishBreakout =
+    breakout.close > upper && breakout.close > breakout.open;
+  const bearishBreakout =
+    breakout.close < lower && breakout.close < breakout.open;
+
+  if (!bullishBreakout && !bearishBreakout) return null;
+
+  // Structure uses only candles preceding the breakout.
+  // Each pivot requires two candles on its left and right.
+  const structureCandles = h4.slice(0, breakoutIndex);
+  const swingHighs: number[] = [];
+  const swingLows: number[] = [];
+
+  for (let i = 2; i < structureCandles.length - 2; i++) {
+    const c = structureCandles[i];
+
+    if (
+      c.high > structureCandles[i - 1].high &&
+      c.high > structureCandles[i - 2].high &&
+      c.high > structureCandles[i + 1].high &&
+      c.high > structureCandles[i + 2].high
+    ) {
+      swingHighs.push(c.high);
+    }
+
+    if (
+      c.low < structureCandles[i - 1].low &&
+      c.low < structureCandles[i - 2].low &&
+      c.low < structureCandles[i + 1].low &&
+      c.low < structureCandles[i + 2].low
+    ) {
+      swingLows.push(c.low);
+    }
+  }
+
+  if (swingHighs.length < 2 || swingLows.length < 2) return null;
+
+  const highs = swingHighs.slice(-2);
+  const lows = swingLows.slice(-2);
+
+  const bullishStructure = highs[1] > highs[0] && lows[1] > lows[0];
+  const bearishStructure = highs[1] < highs[0] && lows[1] < lows[0];
+
+  // Reject mixed or unclear structure.
+  if (!bullishStructure && !bearishStructure) return null;
+
+  if (bullishBreakout && !bullishStructure) return null;
+  if (bearishBreakout && !bearishStructure) return null;
+
+  // Next H4 candle must continue beyond both breakout close and boundary.
+  if (bullishBreakout) {
+    if (confirmation.close <= confirmation.open) return null;
+    if (confirmation.close <= breakout.close) return null;
+    if (confirmation.close <= upper) return null;
+  } else {
+    if (confirmation.close >= confirmation.open) return null;
+    if (confirmation.close >= breakout.close) return null;
+    if (confirmation.close >= lower) return null;
+  }
+
+  const atr = calculateATR(h4, 14);
+  if (atr <= 0) return null;
+
+  const direction: 1 | -1 = bullishBreakout ? 1 : -1;
+  const entry = confirmation.close;
+  const round3 = (v: number) => Math.round(v * 1000) / 1000;
+
+  return {
+    instrument: 'XAG/USD' as TradingInstrument,
+    direction: direction === 1 ? 'bullish' : 'bearish',
+    entry,
+    stopLoss: round3(entry - direction * 1.5 * atr),
+    takeProfit: round3(entry + direction * 4.5 * atr),
+    atr,
+    confidence: 65,
+    setupType: GEM_SETUP_TYPES.XAG_DONCHIAN_STRUCTURE_CONFIRMATION,
+    tradeType: 'swing',
+    triggerCloseEpoch,
+    pendingEntry: false,
+    reason: `SHADOW TEST ONLY: H4 Donchian breakout with ${
+      bullishStructure ? 'bullish HH/HL' : 'bearish LH/LL'
+    } structure and next-candle continuation confirmation.`,
+    parameters: [
+      { label: 'Donchian', value: '20-candle breakout', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Breakout quality', value: 'Range >= 1.2 ATR, body >= 60%', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Market structure', value: bullishStructure ? 'Higher highs and higher lows' : 'Lower highs and lower lows', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Confirmation', value: 'Next H4 candle continues beyond breakout close and boundary', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Risk geometry', value: 'SL 1.5 ATR, TP 4.5 ATR, maximum hold 168h', weight: 1, maxWeight: 1, contributing: true },
+    ],
+  };
+}
+
 /**
  * Gem 8: USD/JPY Swing (H1 Z-score reversion with the H4 trend) — fallback when SMC
  * finds no USD/JPY setup, as the EUR/USD gem is for EUR/USD.
@@ -769,6 +1061,84 @@ export function evaluateGbpUsdZScore(h1Candles: CandleData[], nowEpoch: number):
  *   +0.22R/trade, holdout +0.35R (54), luck 1.2% — but chosen after seeing the holdout and
  *   flat in the first third (+0.03R), so unproven.
  */
+
+/**
+ * SHADOW: XAU/USD Asian Breakout Variant B.
+ * Asian range 00:00-07:00 UTC.
+ * Range must be below 3 � H1 ATR sampled at 06:00 UTC.
+ * First M15 breakout close between 07:00 and 17:00 UTC.
+ * Entry at breakout close, SL at range midpoint, TP 2R, hold 10h.
+ */
+export function evaluateXauAsianBreakoutVariantB(
+  m15Candles: CandleData[],
+  h1Candles: CandleData[],
+  nowEpoch: number,
+): SelectiveGemSetup | null {
+  const m15 = closedOnly(m15Candles, M15_SECONDS, nowEpoch);
+  const h1 = closedOnly(h1Candles, H1_SECONDS, nowEpoch);
+
+  const dayStart = Math.floor(nowEpoch / D1_SECONDS) * D1_SECONDS;
+  const asiaEnd = dayStart + 7 * 3600;
+
+  if (nowEpoch < asiaEnd) return null;
+
+  const asia = m15.filter(c => c.epoch >= dayStart && c.epoch < asiaEnd);
+  if (asia.length < 20) return null;
+
+  const hi = Math.max(...asia.map(c => c.high));
+  const lo = Math.min(...asia.map(c => c.low));
+  const range = hi - lo;
+  if (range <= 0) return null;
+
+  const atrIndex = h1.findIndex(c => c.epoch === dayStart + 6 * 3600);
+  if (atrIndex < 0) return null;
+
+  const atrSeries = calculateResearchATRSeries(h1, 14);
+  const atrAt0600 = atrSeries[atrIndex];
+
+  if (!Number.isFinite(atrAt0600) || atrAt0600 <= 0) return null;
+  if (range >= 3 * atrAt0600) return null;
+
+  const breakoutWindow = m15.filter(
+    c => c.epoch >= asiaEnd && c.epoch < dayStart + 17 * 3600,
+  );
+
+  const breakout = breakoutWindow.find(c => c.close > hi || c.close < lo);
+  if (!breakout) return null;
+
+  const triggerCloseEpoch = breakout.epoch + M15_SECONDS;
+  if (triggerCloseEpoch <= nowEpoch - H1_SECONDS) return null;
+
+  const direction: 1 | -1 = breakout.close > hi ? 1 : -1;
+  const entry = breakout.close;
+  const stopLoss = (hi + lo) / 2;
+  const risk = Math.abs(entry - stopLoss);
+
+  if (risk <= 0 || direction * (entry - stopLoss) <= 0) return null;
+
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const utc = (e: number) => new Date(e * 1000).toISOString().slice(11, 16);
+
+  return {
+    instrument: 'XAU/USD',
+    direction: direction === 1 ? 'bullish' : 'bearish',
+    entry,
+    stopLoss: round2(stopLoss),
+    takeProfit: round2(entry + direction * 2 * risk),
+    atr: atrAt0600,
+    confidence: 65,
+    setupType: GEM_SETUP_TYPES.XAU_ASIA_BREAKOUT_VARIANT_B,
+    tradeType: 'day',
+    triggerCloseEpoch,
+    reason: `SHADOW TEST: XAU Asian Breakout Variant B. M15 breakout at ${utc(triggerCloseEpoch)} UTC. Asian range ${lo.toFixed(2)}-${hi.toFixed(2)}, H1 ATR ${atrAt0600.toFixed(2)}. SL midpoint, TP 2R, maximum hold 10 hours. Do not trade.`,
+    parameters: [
+      { label: 'Asian range', value: `${lo.toFixed(2)}-${hi.toFixed(2)}`, weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Volatility filter', value: `${range.toFixed(2)} < 3 � ${atrAt0600.toFixed(2)}`, weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Breakout', value: `${direction === 1 ? 'Bullish' : 'Bearish'} M15 close at ${utc(triggerCloseEpoch)} UTC`, weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Risk geometry', value: 'SL midpoint, TP 2R, maximum hold 10h', weight: 1, maxWeight: 1, contributing: true },
+    ],
+  };
+}
 export function evaluateXauAsianBreakout(m15Candles: CandleData[], nowEpoch: number): SelectiveGemSetup | null {
   const m15 = closedOnly(m15Candles, M15_SECONDS, nowEpoch);
   if (!m15.length) return null;
@@ -805,6 +1175,60 @@ export function evaluateXauAsianBreakout(m15Candles: CandleData[], nowEpoch: num
       { label: 'Asian range', value: `${lo.toFixed(2)}-${hi.toFixed(2)} (00:00-07:00 UTC)`, weight: 1, maxWeight: 1, contributing: true },
       { label: 'Breakout', value: `first M15 close ${dir === 1 ? 'above' : 'below'} it, ${utc(closeEpoch)} UTC`, weight: 1, maxWeight: 1, contributing: true },
       { label: 'Risk Geometry', value: 'SL range midpoint, TP 2R, out after 10h', weight: 1, maxWeight: 1, contributing: true },
+    ],
+  };
+}
+
+/**
+ * SHADOW — Gold (XAU/USD) H4 Donchian body breakout, swing trade (admin only, "do not trade").
+ * Silver's rule with a stricter body filter.
+ * Setup: the last closed H4 candle has range >= 1.2 ATR(14, H4) and a body >= 70% of it,
+ *   and closes beyond the high (long, green) or low (short, red) of the 20 candles before it.
+ * Signal: on the first hourly run after it closes, a market order at its close.
+ * Risk: SL 1.5 ATR, TP 3R (4.5 ATR); out after 168h.
+ * Backtest (research-agent.ts): 38 trades, 47.4% wins, +0.723R/trade, holdout +0.957R,
+ *   max drawdown 3R; 0.5% of random-walk years did as well. A backtest, not proof.
+ */
+export function evaluateXauDonchian(h4Candles: CandleData[], nowEpoch: number): SelectiveGemSetup | null {
+  const h4 = closedOnly(h4Candles, H4_SECONDS, nowEpoch);
+  if (h4.length < 53) return null;
+  const i = h4.length - 1;
+  const c = h4[i];
+  const closeEpoch = c.epoch + H4_SECONDS;
+  if (closeEpoch <= nowEpoch - H1_SECONDS) return null;
+
+  const atr = calculateATR(h4, 14);
+  if (atr <= 0) return null;
+  const range = c.high - c.low, body = Math.abs(c.close - c.open);
+  if (range < 1.2 * atr || body / range < 0.7) return null;
+  let hi = -Infinity, lo = Infinity;
+  for (let k = 1; k <= 20; k++) { hi = Math.max(hi, h4[i - k].high); lo = Math.min(lo, h4[i - k].low); }
+  const dir: 1 | -1 | 0 = c.close > hi && c.close > c.open ? 1 : c.close < lo && c.close < c.open ? -1 : 0;
+  if (!dir) return null;
+
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const entry = c.close;
+  const utc = (e: number) => new Date(e * 1000).toISOString().slice(5, 16).replace('T', ' ');
+  const side = dir === 1 ? 'high' : 'low';
+  const pct = Math.round((body / range) * 100);
+  const level = (dir === 1 ? hi : lo).toFixed(2);
+  return {
+    instrument: 'XAU/USD' as TradingInstrument,
+    direction: dir === 1 ? 'bullish' : 'bearish',
+    entry,
+    stopLoss: round2(entry - dir * 1.5 * atr),
+    takeProfit: round2(entry + dir * 4.5 * atr),
+    atr,
+    confidence: 65,
+    setupType: GEM_SETUP_TYPES.XAU_DONCHIAN,
+    tradeType: 'swing',
+    triggerCloseEpoch: closeEpoch,
+    reason: 'SHADOW TEST — Gold Donchian Breakout: the H4 candle closed at ' + utc(closeEpoch) + ' UTC with a ' + pct + '% body beyond the 20-candle ' + side + ' ' + level + '. Market entry at its close; stop 1.5 ATR, target 3R, out after 7 days. Forward test only; do not trade.',
+    parameters: [
+      { label: 'Signal candle', value: 'H4 closed ' + utc(closeEpoch) + ' UTC', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Breakout candle', value: 'range ' + (range / atr).toFixed(2) + 'x ATR, body ' + pct + '%', weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Breakout', value: 'close beyond the 20-candle ' + side + ' ' + level, weight: 1, maxWeight: 1, contributing: true },
+      { label: 'Risk Geometry', value: 'SL 1.5x ATR, TP 4.5x ATR (3:1 R:R), out after 7 days', weight: 1, maxWeight: 1, contributing: true },
     ],
   };
 }

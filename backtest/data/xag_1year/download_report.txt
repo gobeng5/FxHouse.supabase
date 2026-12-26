@@ -1,0 +1,3 @@
+H4: SUCCESS, 1536 candles
+H1: SUCCESS, 5780 candles
+M15: FAILED, You have reached the rate limit for ticks_history_expensive.

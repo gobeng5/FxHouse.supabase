@@ -63,6 +63,13 @@ export const BENCHMARKS: Record<string, Benchmark> = {
     label: 'V75 H1 inside-bar (shadow)', liveSince: '2026-11-01T00:00:00Z', avgR: 0.114, sdR: 1.187, winRate: 47.4, worstLosingStreak: 8, tradesPerYear: 266,
     byRegime: { quiet: { n: 70, avgR: 0.214 }, normal: { n: 117, avgR: 0.035 }, wild: { n: 79, avgR: 0.144 } },
   },
+  // Gold Donchian: shadow since 2026-12-06. Average R, win rate and trades are from the research run;
+  // sdR is estimated from the win rate at 3R / -1R and the worst losing streak from the 3R max drawdown.
+  // Replace both with the research runner's exact figures when you have them.
+  gem_xau_donchian: {
+    label: 'Gold Donchian (shadow)', liveSince: '2026-12-06T00:00:00Z', avgR: 0.723, sdR: 2.0, winRate: 47.4, worstLosingStreak: 3, tradesPerYear: 38,
+    byRegime: { quiet: { n: 0, avgR: 0 }, normal: { n: 0, avgR: 0 }, wild: { n: 0, avgR: 0 } },
+  },
   gem_gbpusd_zscore: {
     label: 'GBP/USD Z-score (shadow)', liveSince: '2026-10-31T00:00:00Z', avgR: 0.081, sdR: 1.03, winRate: 54.9, worstLosingStreak: 4, tradesPerYear: 71,
     byRegime: { quiet: { n: 19, avgR: -0.055 }, normal: { n: 38, avgR: 0.008 }, wild: { n: 14, avgR: 0.463 } },

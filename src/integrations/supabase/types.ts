@@ -117,6 +117,7 @@ export type Database = {
           session: string | null
           shadow: boolean
           setup_type: string | null
+          trigger_close_epoch: number | null
           spread_applied: number | null
           spread_multiplier_applied: number | null
           stop_loss: number
@@ -154,6 +155,7 @@ export type Database = {
           session?: string | null
           shadow?: boolean
           setup_type?: string | null
+          trigger_close_epoch?: number | null
           spread_applied?: number | null
           spread_multiplier_applied?: number | null
           stop_loss: number
@@ -191,6 +193,7 @@ export type Database = {
           session?: string | null
           shadow?: boolean
           setup_type?: string | null
+          trigger_close_epoch?: number | null
           spread_applied?: number | null
           spread_multiplier_applied?: number | null
           stop_loss?: number

@@ -51,6 +51,8 @@ export interface IntrabarSetup {
    * The first candle starting at or after fill + this closes the trade at its open.
    */
   maxHoldHours?: number;
+  /** Number of completed H1 candles before a time exit. */
+  maxHoldBars?: number;
 }
 
 export type IntrabarTarget = 'SL' | 'TP1' | 'TP2' | 'TP3' | 'TIME';
@@ -144,7 +146,12 @@ export function resolveIntrabar(
   const qTP2 = tp2 !== null ? tp2 + shift : null;
   const qTP3 = tp3 !== null ? tp3 + shift : null;
 
+  let barsHeld = 0;
+
   for (const candle of relevant) {
+    // GBP/USD counts completed H1 candles only.
+    if (setup.maxHoldBars && candle.epoch + 3600 > Math.floor(Date.now() / 1000)) continue;
+
     const path = candlePath(candle);
 
     // Entry fill first — a pending order can only be resolved after it fills.
@@ -160,7 +167,7 @@ export function resolveIntrabar(
 
     // Time exit: still open when the hold limit runs out → close at this candle's open,
     // received at the opposite side of the book (open - shift), as in the backtests.
-    if (setup.maxHoldHours) {
+    if (!setup.maxHoldBars && setup.maxHoldHours) {
       const filledAt = result.entryFilledAtEpoch ?? setup.generatedAtEpoch;
       if (candle.epoch >= filledAt + setup.maxHoldHours * 3600) {
         const exit = candle.open - shift;
@@ -168,7 +175,7 @@ export function resolveIntrabar(
         result.outcome = gain > 0 ? 'won' : 'lost';
         result.targetHit = 'TIME';
         result.exitPrice = exit;
-        result.resolvedAtEpoch = candle.epoch;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch;
         break;
       }
     }
@@ -187,7 +194,7 @@ export function resolveIntrabar(
         result.outcome = 'lost';
         result.targetHit = 'SL';
         result.exitPrice = stopLoss;
-        result.resolvedAtEpoch = candle.epoch;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch;
         decided = true;
         break;
       }
@@ -196,7 +203,7 @@ export function resolveIntrabar(
         result.outcome = 'won';
         result.targetHit = 'TP3';
         result.exitPrice = tp3;
-        result.resolvedAtEpoch = candle.epoch;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch;
         result.ambiguous = slInCandle;
         decided = true;
         break;
@@ -206,7 +213,7 @@ export function resolveIntrabar(
         result.outcome = 'won';
         result.targetHit = 'TP2';
         result.exitPrice = tp2;
-        result.resolvedAtEpoch = candle.epoch;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch;
         result.ambiguous = slInCandle;
         decided = true;
         break;
@@ -222,6 +229,19 @@ export function resolveIntrabar(
         result.exitPrice = stopLoss;
       }
       break;
+    }
+
+    if (setup.maxHoldBars) {
+      barsHeld++;
+      if (barsHeld >= setup.maxHoldBars) {
+        const exit = candle.close - shift;
+        const gain = direction === 'bullish' ? exit - effEntry : effEntry - exit;
+        result.outcome = gain > 0 ? 'won' : 'lost';
+        result.targetHit = 'TIME';
+        result.exitPrice = exit;
+        result.resolvedAtEpoch = candle.epoch + 3600;
+        break;
+      }
     }
   }
 

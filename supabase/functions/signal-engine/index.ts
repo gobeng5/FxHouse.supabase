@@ -1,11 +1,12 @@
-import { analyzeMarket } from '../_shared/analysis/marketAnalysis.ts';
+import {
+  analyzeMarket } from '../_shared/analysis/marketAnalysis.ts';
 import type { AnalysisResult } from '../_shared/analysis/marketAnalysis.ts';
 import { computeSwingConfidence } from '../_shared/analysis/swingConfidence.ts';
-import type { TradingInstrument, TrendDirection } from '../_shared/analysis/core.ts';
+import type { CandleData, TradingInstrument, TrendDirection } from '../_shared/analysis/core.ts';
 import { findOrderBlocks as findOrderBlocksShared, findFairValueGaps as findFairValueGapsShared, analyzeAsianSession } from '../_shared/analysis/smcAnalysis.ts';
 import type { OrderBlock, FairValueGap } from '../_shared/analysis/smcAnalysis.ts';
 import { entryNeedsFill, evaluateSmcChochFvg, resolutionStartEpoch, SMC_CONFIDENCE, SMC_SETUP_TYPE, SMC_US100_SETUP_TYPE, smcSetupTypeFor } from '../_shared/analysis/smcChochFvg.ts';
-import { maxHoldHours } from '../_shared/analysis/holdLimits.ts';
+import { maxHoldBars, maxHoldHours, holdLimitLabel } from '../_shared/analysis/holdLimits.ts';
 import { formatLotSuggestion, suggestLots } from '../_shared/analysis/positionSize.ts';
 import { alertHeader, strategyLabel, strategyName } from '../_shared/analysis/strategyNames.ts';
 import {
@@ -14,12 +15,16 @@ import {
   evaluateV10StarReversal,
   evaluateBoom1000Donchian,
   evaluateXagDonchian,
+  evaluateXagDonchianStructureConfirmation,
   evaluateUsdJpyZScore,
   evaluateGbpUsdZScore,
+  evaluateXauAsianBreakoutVariantB,
   evaluateXauAsianBreakout,
+
   evaluateV75InsideBarH1,
   GEM_SETUP_TYPES,
   type SelectiveGemSetup,
+  evaluateEurUsdZScoreM15Shadow
 } from '../_shared/analysis/selectiveGems.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 
@@ -150,7 +155,7 @@ const triggerLines = (breakdown: unknown): string[] => {
 };
 
 async function sendTelegramSignalAlert(
-  supabase: ReturnType<typeof createClient>,
+  supabase: any,
   settings: Record<string, any>,
   saved: Record<string, any>,
 ) {
@@ -307,7 +312,7 @@ const formatHeld = (minutes: number | null): string => {
  * Called by the generated_signals trigger once a trade closes (won / lost /
  * breakeven), whoever closed it. Claims the row first so the alert goes out once.
  */
-async function sendCloseAlert(supabase: ReturnType<typeof createClient>, id: string) {
+async function sendCloseAlert(supabase: any, id: string) {
   const { data: row, error: claimErr } = await supabase
     .from('generated_signals')
     .update({ close_notified_at: new Date().toISOString() })
@@ -334,7 +339,7 @@ async function sendCloseAlert(supabase: ReturnType<typeof createClient>, id: str
   const isTime = String(row.notes ?? '').startsWith('Time exit');
   const header = `${row.shadow ? '🧪 SHADOW · ' : ''}${row.outcome === 'won' ? '✅ *Trade closed — WIN*' : row.outcome === 'lost' ? '❌ *Trade closed — LOSS*' : '➖ *Trade closed — BREAKEVEN*'}`;
   const reason = isTime
-    ? `⏱ Time exit: still open after the ${maxHoldHours(row.setup_type, row.trade_type)}h hold limit, closed at market`
+    ? `⏱ Time exit: still open after the ${holdLimitLabel(row.setup_type, row.trade_type)} hold limit, closed at market`
     : row.outcome === 'won' ? '🎯 Target hit' : row.outcome === 'lost' ? '🛑 Stop loss hit' : '➖ Closed at entry';
   const r = row.r_multiple != null ? Number(row.r_multiple) : null;
   const pips = row.actual_pnl_pips != null ? Number(row.actual_pnl_pips) : null;
@@ -469,21 +474,21 @@ function analyzeStructure(candles: CandleData[]) {
   const highs = swings.filter(s => s.type === 'high').slice(-4);
   const lows = swings.filter(s => s.type === 'low').slice(-4);
   if (highs.length < 2 || lows.length < 2) return { trend: 'ranging' as const, structure: 'ranging' as const, lastHigh: candles[candles.length - 1].high, lastLow: candles[candles.length - 1].low, bos: null as string | null, choch: null as string | null };
-  
+
   const lastH = highs[highs.length - 1].price, prevH = highs[highs.length - 2].price;
   const lastL = lows[lows.length - 1].price, prevL = lows[lows.length - 2].price;
   const hh = lastH > prevH, hl = lastL > prevL, lh = lastH < prevH, ll = lastL < prevL;
-  
+
   let trend: 'bullish' | 'bearish' | 'ranging' = 'ranging';
   let structure: 'HH_HL' | 'LH_LL' | 'ranging' = 'ranging';
   if (hh && hl) { trend = 'bullish'; structure = 'HH_HL'; }
   else if (lh && ll) { trend = 'bearish'; structure = 'LH_LL'; }
-  
+
   const price = candles[candles.length - 1].close;
   let bos: string | null = null;
   if (price > lastH && trend === 'bearish') bos = 'bullish';
   else if (price < lastL && trend === 'bullish') bos = 'bearish';
-  
+
   let choch: string | null = null;
   if (!bos && highs.length >= 3 && lows.length >= 3) {
     if ((trend === 'bearish' || structure === 'LH_LL') && lastL > prevL && lastH > prevH) {
@@ -493,7 +498,7 @@ function analyzeStructure(candles: CandleData[]) {
       choch = 'bearish';
     }
   }
-  
+
   return { trend, structure, lastHigh: lastH, lastLow: lastL, bos, choch };
 }
 
@@ -545,7 +550,7 @@ function calculateOBV(candles: CandleData[]) {
   const recent = obv.slice(-10);
   const sma = recent.reduce((s, v) => s + v, 0) / recent.length;
   const trend = obv[obv.length - 1] > sma * 1.02 ? 'bullish' : obv[obv.length - 1] < sma * 0.98 ? 'bearish' : 'neutral';
-  
+
   let divergence: 'bullish_divergence' | 'bearish_divergence' | 'none' = 'none';
   if (candles.length >= 20) {
     const priceUp = candles[candles.length - 1].close > candles[candles.length - 20].close;
@@ -561,7 +566,7 @@ function detectLiquiditySweep(candles: CandleData[], tolerance = 0.0002): { dete
   const highs = candles.map(c => c.high);
   const lows = candles.map(c => c.low);
   const recentRange = 10;
-  
+
   for (let i = 0; i < lows.length - 2; i++) {
     for (let j = i + 1; j < lows.length - 1; j++) {
       if (Math.abs(lows[i] - lows[j]) < tolerance * lows[i]) {
@@ -574,7 +579,7 @@ function detectLiquiditySweep(candles: CandleData[], tolerance = 0.0002): { dete
       }
     }
   }
-  
+
   for (let i = 0; i < highs.length - 2; i++) {
     for (let j = i + 1; j < highs.length - 1; j++) {
       if (Math.abs(highs[i] - highs[j]) < tolerance * highs[i]) {
@@ -587,7 +592,7 @@ function detectLiquiditySweep(candles: CandleData[], tolerance = 0.0002): { dete
       }
     }
   }
-  
+
   return { detected: false, direction: null };
 }
 
@@ -944,7 +949,7 @@ interface SignalOutput {
   confluence_breakdown: { label: string; value: string; weight: number; maxWeight: number; contributing: boolean }[] | null;
   confluence_score_total: number | null;
   confluence_score_max: number | null;
-  /** SMC CHoCH + FVG only: close time of the trigger candle. Not stored; used to avoid issuing a setup twice. */
+  /** Closed-candle trigger epoch, persisted for accurate outcome resolution and duplicate prevention. */
   trigger_close_epoch?: number;
 }
 
@@ -1001,16 +1006,14 @@ function generateSmcSignal(
 // Silver Donchian and US100 SMC ran here from 2026-10-26 and went live on 2026-10-31.
 const SHADOW_STRATEGIES: { instrument: string; m15?: boolean; d1?: boolean; evaluate: (h4: CandleData[], h1: CandleData[], now: number, m15: CandleData[], d1: CandleData[]) => SignalOutput | null }[] = [
   {
-    // The EUR/USD Z-score gem, live 2026-10-17 to 2026-11-04, as it ran: only when SMC has no
-    // EUR/USD setup. Deriv's daily count spans weekends: 400 returns the ~285 the gem needs.
     instrument: 'EUR/USD',
-    d1: true,
-    evaluate: (h4, h1, now, _m15, d1) => {
-      if (d1.length < 200 || generateSmcSignal('EUR/USD', h4, h1, now)) return null;
-      const g = evaluateEurUsdZScore(d1, h1, now);
-      return g ? generateSelectiveGemSignal(g, h1, now) : null;
+    m15: true,
+    evaluate: (h4, _h1, now, m15) => {
+      const g = evaluateEurUsdZScoreM15Shadow(h4, m15, now);
+      return g ? generateSelectiveGemSignal(g, m15, now) : null;
     },
   },
+
   {
     // The GBP/USD z-score gem as it would run live: only in hours when SMC has no GBP/USD setup.
     instrument: 'GBP/USD',
@@ -1020,32 +1023,51 @@ const SHADOW_STRATEGIES: { instrument: string; m15?: boolean; d1?: boolean; eval
       return g ? generateSelectiveGemSignal(g, h1, now) : null;
     },
   },
-  {
-    // Day trade: the first M15 close beyond gold's 00:00-07:00 UTC range, taken on the next hourly run.
-    instrument: 'XAU/USD',
-    m15: true,
-    evaluate: (_h4, h1, now, m15) => { const g = evaluateXauAsianBreakout(m15, now); return g ? generateSelectiveGemSignal(g, h1, now) : null; },
-  },
+
   {
     // Day trade: H1 inside-bar breakout, 2R, out after 12h.
     instrument: 'V75',
     evaluate: (_h4, h1, now) => { const g = evaluateV75InsideBarH1(h1, now); return g ? generateSelectiveGemSignal(g, h1, now) : null; },
   },
+  {
+    // Research-only XAG H4 Donchian Structure + Confirmation.
+    instrument: 'XAG/USD',
+    evaluate: (h4, h1, now) => {
+      const g = evaluateXagDonchianStructureConfirmation(h4, now);
+      return g ? generateSelectiveGemSignal(g, h1, now) : null;
+    },
+  },
+  {
+    // XAU Asian Breakout Variant B, shadow only.
+    instrument: 'XAU/USD',
+    m15: true,
+    evaluate: (_h4, h1, now, m15) => {
+      const g = evaluateXauAsianBreakoutVariantB(m15, h1, now);
+      return g ? generateSelectiveGemSignal(g, h1, now) : null;
+    },
+  },
 ];
 
-async function runShadowStrategies(supabase: ReturnType<typeof createClient>, settings: Record<string, any>, errors: string[]) {
+async function runShadowStrategies(supabase: any, settings: Record<string, any>, errors: string[]) {
+  console.log(`[SHADOW] Runner started. User=${settings.user_id}`);
   const nowEpoch = Math.floor(Date.now() / 1000);
   for (const sh of SHADOW_STRATEGIES) {
     try {
       const symbol = DERIV_SYMBOL_MAP[sh.instrument];
       const [fourHour, oneHour, fifteen, daily] = await Promise.all([
-        fetchCandles(symbol, 14400, 250), fetchCandles(symbol, 3600, 200), sh.m15 ? fetchCandles(symbol, 900, 120) : Promise.resolve([]),
+        fetchCandles(symbol, 14400, 250), fetchCandles(symbol, 3600, 200), sh.m15 ? fetchCandles(symbol, 900, 250) : Promise.resolve([]),
         sh.d1 ? fetchCandles(symbol, 86400, 400) : Promise.resolve([]),
       ]);
+      console.log(`[SHADOW] ${sh.instrument} candles H4=${fourHour.length}, H1=${oneHour.length}, M15=${fifteen.length}, D1=${daily.length}`);
+      console.log(`[SHADOW] ${sh.instrument} latest epochs H4=${fourHour.at(-1)?.epoch ?? "none"}, M15=${fifteen.at(-1)?.epoch ?? "none"}`);
       const signal = sh.evaluate(fourHour, oneHour, nowEpoch, fifteen, daily);
-      if (!signal) continue;
+      if (!signal) {
+        console.log(`[SHADOW] ${sh.instrument}: evaluator returned no signal.`);
+        continue;
+      }
+      console.log(`[SHADOW] ${sh.instrument}: SIGNAL FOUND. Setup=${signal.setup_type}, direction=${signal.direction}, entry=${signal.entry_price}`);
 
-      // Once per trigger candle, and one open shadow trade per instrument.
+      // Once per trigger candle, and one open shadow trade per instrument and strategy.
       const since = new Date((signal.trigger_close_epoch ?? nowEpoch - 3600) * 1000).toISOString();
       const { data: existing, error: dupErr } = await supabase
         .from('generated_signals')
@@ -1053,10 +1075,19 @@ async function runShadowStrategies(supabase: ReturnType<typeof createClient>, se
         .eq('user_id', settings.user_id)
         .eq('instrument', sh.instrument)
         .eq('shadow', true)
+        .eq('setup_type', signal.setup_type)
         .or(`outcome.eq.pending,generated_at.gte.${since}`)
         .limit(1);
-      if (dupErr) { errors.push(`${sh.instrument} (shadow): duplicate check failed - ${dupErr.message}`); continue; }
-      if (existing?.length) continue;
+      if (dupErr) {
+        console.error(`[SHADOW] ${sh.instrument}: duplicate check failed: ${dupErr.message}`);
+        errors.push(`${sh.instrument} (shadow): duplicate check failed - ${dupErr.message}`);
+        continue;
+      }
+      if (existing?.length) {
+        console.log(`[SHADOW] ${sh.instrument}: duplicate/open-trade check blocked insertion.`);
+        continue;
+      }
+      console.log(`[SHADOW] ${sh.instrument}: duplicate check passed. Saving.`);
 
       const { data: saved, error: saveErr } = await supabase
         .from('generated_signals')
@@ -1067,6 +1098,7 @@ async function runShadowStrategies(supabase: ReturnType<typeof createClient>, se
           trade_type: signal.trade_type,
           confidence: signal.confidence,
           setup_type: signal.setup_type,
+          trigger_close_epoch: signal.trigger_close_epoch ?? null,
           entry_price: signal.entry_price,
           effective_entry: signal.effective_entry,
           spread_applied: signal.spread_applied,
@@ -1088,9 +1120,17 @@ async function runShadowStrategies(supabase: ReturnType<typeof createClient>, se
         })
         .select()
         .single();
-      if (saveErr) { errors.push(`${sh.instrument} (shadow): Save failed - ${saveErr.message}`); continue; }
-      await sendTelegramSignalAlert(supabase, settings, saved);
+      if (saveErr) {
+        console.error(`[SHADOW] ${sh.instrument}: database save failed: ${saveErr.message}`);
+        errors.push(`${sh.instrument} (shadow): Save failed - ${saveErr.message}`);
+        continue;
+      }
+      console.log(`[SHADOW] ${sh.instrument}: SAVED. ID=${saved.id}, shadow=${saved.shadow}`);
+      if (signal.setup_type !== 'gem_eurusd_zscore_m15_shadow') {
+        await sendTelegramSignalAlert(supabase, settings, saved);
+      }
     } catch (err) {
+      console.error(`[SHADOW] ${sh.instrument}: unexpected error:`, err);
       errors.push(`${sh.instrument} (shadow): ${err instanceof Error ? err.message : 'Unknown error'}`);
     }
   }
@@ -1144,7 +1184,7 @@ function generateSignal(
   const closes4h = fourHourCandles.map(c => c.close);
   const closesDaily = dailyCandles.map(c => c.close);
   const closes1h = oneHourCandles.map(c => c.close);
-  
+
   // Daily bias
   const dailyStruct = analyzeStructure(dailyCandles);
   const fourHourStruct = analyzeStructure(fourHourCandles);
@@ -1166,7 +1206,7 @@ function generateSignal(
   const liqSweep4H = detectLiquiditySweep(fourHourCandles);
   const liqSweep1H = detectLiquiditySweep(oneHourCandles);
   const liqSweepDaily = detectLiquiditySweep(dailyCandles);
-  
+
   // Advanced SMC analysis
   const breakers4H = findBreakerBlocks(fourHourCandles);
   const breakersDaily = findBreakerBlocks(dailyCandles);
@@ -1176,46 +1216,46 @@ function generateSignal(
   const displacementDaily = detectDisplacement(dailyCandles);
   const currentPrice = fourHourCandles[fourHourCandles.length - 1].close;
   const ces = findConsequentEncroachments(fvgs, currentPrice, fourHourATR);
-  
+
   // Synthetic-specific: spike detection
   if (isSynthetic && detectSpike(fourHourCandles)) {
     console.log(`Spike detected on ${instrument}, skipping signal`);
     return null;
   }
-  
+
   // Score direction
   let bullScore = 0, bearScore = 0;
-  
+
   // Daily trend bias (weight: 3)
   if (dailyStruct.trend === 'bullish') bullScore += 3;
   if (dailyStruct.trend === 'bearish') bearScore += 3;
-  
+
   // 4H structure (weight: 3)
   if (fourHourStruct.structure === 'HH_HL') bullScore += 3;
   if (fourHourStruct.structure === 'LH_LL') bearScore += 3;
-  
+
   // 1H structure — early trend shift detection (weight: 2)
   if (oneHourStruct.structure === 'HH_HL') bullScore += 2;
   if (oneHourStruct.structure === 'LH_LL') bearScore += 2;
-  
+
   // 1H BOS — early breakout detection (weight: 2)
   if (oneHourStruct.bos === 'bullish') bullScore += 2;
   if (oneHourStruct.bos === 'bearish') bearScore += 2;
-  
+
   // 1H CHoCH — early reversal detection (weight: 2)
   if (oneHourStruct.choch === 'bullish') bullScore += 2;
   if (oneHourStruct.choch === 'bearish') bearScore += 2;
-  
+
   // BOS 4H (weight: 3)
   if (fourHourStruct.bos === 'bullish') bullScore += 3;
   if (fourHourStruct.bos === 'bearish') bearScore += 3;
-  
+
   // CHoCH 4H (weight: 2)
   if (fourHourStruct.choch === 'bullish') bullScore += 2;
   if (fourHourStruct.choch === 'bearish') bearScore += 2;
   if (dailyStruct.choch === 'bullish') bullScore += 1;
   if (dailyStruct.choch === 'bearish') bearScore += 1;
-  
+
   // Liquidity Sweep (weight: 2)
   if (liqSweep4H.detected && liqSweep4H.direction === 'bullish') bearScore += 2;
   if (liqSweep4H.detected && liqSweep4H.direction === 'bearish') bullScore += 2;
@@ -1223,11 +1263,11 @@ function generateSignal(
   if (liqSweep1H.detected && liqSweep1H.direction === 'bearish') bullScore += 1;
   if (liqSweepDaily.detected && liqSweepDaily.direction === 'bullish') bearScore += 1;
   if (liqSweepDaily.detected && liqSweepDaily.direction === 'bearish') bullScore += 1;
-  
+
   // MAs (weight: 2)
   if (dailyMAs.trend === 'bullish') bullScore += 2;
   if (dailyMAs.trend === 'bearish') bearScore += 2;
-  
+
   // MACD (weight: 1 each)
   if (dailyMACD.signal === 'bullish') bullScore += 1;
   if (dailyMACD.signal === 'bearish') bearScore += 1;
@@ -1235,21 +1275,21 @@ function generateSignal(
   if (fourHourMACD.signal === 'bearish') bearScore += 1;
   if (oneHourMACD.signal === 'bullish') bullScore += 1;
   if (oneHourMACD.signal === 'bearish') bearScore += 1;
-  
+
   // RSI (weight: 1)
   if (dailyRSI > 50) bullScore += 1; else bearScore += 1;
   if (fourHourRSI > 50) bullScore += 1; else bearScore += 1;
   if (oneHourRSI > 50) bullScore += 1; else bearScore += 1;
-  
+
   // OBs and FVGs (weight: 1 each)
   const bullOBs = obs.filter(o => o.type === 'bullish' && !o.mitigated).length + obs1h.filter(o => o.type === 'bullish' && !o.mitigated).length;
   const bearOBs = obs.filter(o => o.type === 'bearish' && !o.mitigated).length + obs1h.filter(o => o.type === 'bearish' && !o.mitigated).length;
   if (bullOBs > bearOBs) bullScore += 1; else if (bearOBs > bullOBs) bearScore += 1;
-  
+
   const bullFVGs = fvgs.filter(f => f.type === 'bullish').length + fvgs1h.filter(f => f.type === 'bullish').length;
   const bearFVGs = fvgs.filter(f => f.type === 'bearish').length + fvgs1h.filter(f => f.type === 'bearish').length;
   if (bullFVGs > bearFVGs) bullScore += 1; else if (bearFVGs > bullFVGs) bearScore += 1;
-  
+
   // Volume (weight: 2)
   if (obv4h.trend === 'bullish') bullScore += 1; else if (obv4h.trend === 'bearish') bearScore += 1;
   if (obv1h.trend === 'bullish') bullScore += 1; else if (obv1h.trend === 'bearish') bearScore += 1;
@@ -1257,9 +1297,9 @@ function generateSignal(
   if (obv4h.divergence === 'bearish_divergence') bearScore += 2;
   if (obv1h.divergence === 'bullish_divergence') bullScore += 1;
   if (obv1h.divergence === 'bearish_divergence') bearScore += 1;
-  
+
   // ===== NEW: Advanced SMC Scoring =====
-  
+
   // Breaker Blocks (weight: 2) — violated OBs that flipped polarity
   const bullBreakers = breakers4H.filter(b => b.type === 'bullish' && b.qualityScore >= 40).length +
                        breakersDaily.filter(b => b.type === 'bullish' && b.qualityScore >= 40).length;
@@ -1267,25 +1307,25 @@ function generateSignal(
                        breakersDaily.filter(b => b.type === 'bearish' && b.qualityScore >= 40).length;
   if (bullBreakers > 0) bullScore += 2;
   if (bearBreakers > 0) bearScore += 2;
-  
+
   // Inducement (weight: 2) — false breakouts confirming direction
   if (inducement4H.detected && inducement4H.direction === 'bullish') bullScore += 1;
   if (inducement4H.detected && inducement4H.direction === 'bearish') bearScore += 1;
   if (inducementDaily.detected && inducementDaily.direction === 'bullish') bullScore += 1;
   if (inducementDaily.detected && inducementDaily.direction === 'bearish') bearScore += 1;
-  
+
   // Displacement (weight: 2) — strong impulsive moves
   if (displacement4H.detected && displacement4H.direction === 'bullish') bullScore += 1;
   if (displacement4H.detected && displacement4H.direction === 'bearish') bearScore += 1;
   if (displacementDaily.detected && displacementDaily.direction === 'bullish') bullScore += 1;
   if (displacementDaily.detected && displacementDaily.direction === 'bearish') bearScore += 1;
-  
+
   const minDiff = synthProfile ? synthProfile.minScoreDifference : 3;
   const diff = Math.abs(bullScore - bearScore);
   if (diff < minDiff) return null; // No clear direction
-  
+
   const direction: 'bullish' | 'bearish' = bullScore > bearScore ? 'bullish' : 'bearish';
-  
+
   // Premium/Discount zone analysis (post-direction determination)
   let pdResult: PremiumDiscountResult | null = null;
   if (fourHourStruct.trend !== 'ranging') {
@@ -1295,19 +1335,19 @@ function generateSignal(
       if (direction === 'bullish') bullScore += 2; else bearScore += 2;
     }
   }
-  
+
   // Consequent Encroachment bonus (weight: 1)
   const ceAligned = ces.some(ce => ce.fvgType === direction && ce.priceNearCE);
   if (ceAligned) {
     if (direction === 'bullish') bullScore += 1; else bearScore += 1;
   }
-  
+
   // Counter-trend filter
   if (settings.ignore_counter_trend) {
     if (direction === 'bullish' && dailyStruct.trend === 'bearish') return null;
     if (direction === 'bearish' && dailyStruct.trend === 'bullish') return null;
   }
-  
+
   // STRICT STRUCTURAL GATE
   const hasBOS = fourHourStruct.bos === direction || dailyStruct.bos === direction || oneHourStruct.bos === direction;
   const hasCHoCH = fourHourStruct.choch === direction || dailyStruct.choch === direction || oneHourStruct.choch === direction;
@@ -1318,13 +1358,13 @@ function generateSignal(
   // NEW: Displacement can also serve as structural confirmation
   const hasDisplacement = (displacement4H.detected && displacement4H.direction === direction) || (displacementDaily.detected && displacementDaily.direction === direction);
   if (!hasBOS && !hasCHoCH && !hasLiqSweep && !hasStructAlign && !has1HEarlyShift && !hasDisplacement) return null;
-  
+
   // Require OB, FVG, or Breaker Block validation
   const hasOB = obs.some(o => o.type === direction && !o.mitigated) || obs1h.some(o => o.type === direction && !o.mitigated);
   const hasFVG = fvgs.some(f => f.type === direction) || fvgs1h.some(f => f.type === direction);
   const hasBreaker = breakers4H.some(b => b.type === direction && b.qualityScore >= 40) || breakersDaily.some(b => b.type === direction && b.qualityScore >= 40);
   if (!hasOB && !hasFVG && !hasBreaker) return null;
-  
+
   // Volume expansion check
   if (!isSynthetic) {
     const recentRanges = fourHourCandles.slice(-20).map(c => c.high - c.low);
@@ -1338,10 +1378,10 @@ function generateSignal(
     const recentAvg = fourHourCandles.slice(-3).reduce((s, c) => s + (c.high - c.low), 0) / 3;
     if (recentAvg < avgRange * volExpMult) return null;
   }
-  
+
   // Calculate entry, SL, TPs
   let entry: number, stopLoss: number, tp1: number, tp2: number, tp3: number;
-  
+
   const slMult = synthProfile ? synthProfile.slAtrMultiplier : 1.5;
 
   // Volatility-scaled spread — computed BEFORE the stop so the cost floor below
@@ -1385,7 +1425,7 @@ function generateSignal(
     tp2 = entry - risk * 2.5;
     tp3 = entry - risk * 4;
   }
-  
+
   // Spread-adjusted risk/reward — mirror of src/lib/spreadConfig.ts.
   // Symmetric half-spread: buy fills at quote + spread/2, sell at quote - spread/2.
   const effEntry = effectiveEntryWithSpread(direction, entry, spreadApplied);
@@ -1397,7 +1437,7 @@ function generateSignal(
   // Setups that only clear the threshold on paper are rejected here.
   if (rr < minRR) return null;
 
-  
+
   // Confidence — canonical shared module, byte-identical to the web app.
   // The persisted breakdown IS the scored items, so total/max reproduces the number.
   const swingScore = computeSwingConfidence(
@@ -1415,7 +1455,7 @@ function generateSignal(
 
   // Setup type
   const setupType = fourHourStruct.bos ? 'breakout' : fourHourStruct.choch ? 'reversal' : fourHourStruct.trend === dailyStruct.trend ? 'trend_continuation' : 'reversal';
-  
+
   const decimals = getDecimals(instrument);
   const reasoning = [
     synthProfile ? `[${instrument}] Structure clarity: ${synthProfile.structureClarity}/5, Volatility tier: ${synthProfile.volatilityTier}/5.` : '',
@@ -1439,7 +1479,7 @@ function generateSignal(
     `OBV 4H ${obv4h.trend}${obv4h.divergence !== 'none' ? ` with ${obv4h.divergence}` : ''}, 1H ${obv1h.trend}${obv1h.divergence !== 'none' ? ` with ${obv1h.divergence}` : ''}.`,
     `R:R ${rr.toFixed(1)}:1. SL at ${slMult}x ATR.`,
   ].filter(Boolean).join(' ');
-  
+
   return {
     instrument, direction, entry_price: Number(entry.toFixed(decimals)),
     effective_entry: Number(effEntry.toFixed(decimals + 1)),
@@ -1650,6 +1690,8 @@ interface IntrabarSetup {
   spreadMultiplier?: number;
   /** Hours a filled trade may stay open (see _shared/analysis/holdLimits.ts). */
   maxHoldHours?: number;
+  /** Number of completed H1 candles before a time exit. */
+  maxHoldBars?: number;
 }
 
 interface IntrabarResolution {
@@ -1707,7 +1749,12 @@ function resolveIntrabar(setup: IntrabarSetup, candles: CandleData[]): IntrabarR
   const qTP2 = tp2 !== null ? tp2 + shift : null;
   const qTP3 = tp3 !== null ? tp3 + shift : null;
 
+  let barsHeld = 0;
+
   for (const candle of relevant) {
+    // GBP/USD counts completed H1 candles only.
+    if (setup.maxHoldBars && candle.epoch + 3600 > Math.floor(Date.now() / 1000)) continue;
+
     const path = candlePath(candle);
 
     if (!result.entryFilled) {
@@ -1721,7 +1768,7 @@ function resolveIntrabar(setup: IntrabarSetup, candles: CandleData[]): IntrabarR
 
     // Time exit: still open when the hold limit runs out → close at this candle's open,
     // received at the opposite side of the book (open - shift), as in the backtests.
-    if (setup.maxHoldHours) {
+    if (!setup.maxHoldBars && setup.maxHoldHours) {
       const filledAt = result.entryFilledAtEpoch ?? setup.generatedAtEpoch;
       if (candle.epoch >= filledAt + setup.maxHoldHours * 3600) {
         const exit = candle.open - shift;
@@ -1729,7 +1776,7 @@ function resolveIntrabar(setup: IntrabarSetup, candles: CandleData[]): IntrabarR
         result.outcome = gain > 0 ? 'won' : 'lost';
         result.targetHit = 'TIME';
         result.exitPrice = exit;
-        result.resolvedAtEpoch = candle.epoch;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch;
         break;
       }
     }
@@ -1744,15 +1791,15 @@ function resolveIntrabar(setup: IntrabarSetup, candles: CandleData[]): IntrabarR
       }
       if (touched(direction, qSL, price, false)) {
         result.outcome = 'lost'; result.targetHit = 'SL'; result.exitPrice = stopLoss;
-        result.resolvedAtEpoch = candle.epoch; decided = true; break;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch; decided = true; break;
       }
       if (qTP3 !== null && touched(direction, qTP3, price, true)) {
         result.outcome = 'won'; result.targetHit = 'TP3'; result.exitPrice = tp3;
-        result.resolvedAtEpoch = candle.epoch; result.ambiguous = slInCandle; decided = true; break;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch; result.ambiguous = slInCandle; decided = true; break;
       }
       if (qTP2 !== null && touched(direction, qTP2, price, true)) {
         result.outcome = 'won'; result.targetHit = 'TP2'; result.exitPrice = tp2;
-        result.resolvedAtEpoch = candle.epoch; result.ambiguous = slInCandle; decided = true; break;
+        result.resolvedAtEpoch = setup.maxHoldBars ? candle.epoch + 3600 : candle.epoch; result.ambiguous = slInCandle; decided = true; break;
       }
     }
 
@@ -1763,6 +1810,19 @@ function resolveIntrabar(setup: IntrabarSetup, candles: CandleData[]): IntrabarR
         result.outcome = 'lost'; result.targetHit = 'SL'; result.exitPrice = stopLoss;
       }
       break;
+    }
+
+    if (setup.maxHoldBars) {
+      barsHeld++;
+      if (barsHeld >= setup.maxHoldBars) {
+        const exit = candle.close - shift;
+        const gain = direction === 'bullish' ? exit - effEntry : effEntry - exit;
+        result.outcome = gain > 0 ? 'won' : 'lost';
+        result.targetHit = 'TIME';
+        result.exitPrice = exit;
+        result.resolvedAtEpoch = candle.epoch + 3600;
+        break;
+      }
     }
   }
 
@@ -1799,24 +1859,45 @@ async function checkOutcomes(supabase: any) {
   }
 
   if (!pending.length) return { updated: 0, won: 0, lost: 0 };
-  
+
   const instruments = [...new Set(pending.map((s: any) => s.instrument))];
 
   // Fetch 1H OHLC once per instrument for wick replay. Wick replay is the ONLY
   // resolution path — tick checks were retired (no fill gate, no path order).
   const candleMap = new Map<string, CandleData[]>();
+  const m15CandleMap = new Map<string, CandleData[]>();
 
   for (const inst of instruments) {
     const symbol = DERIV_SYMBOL_MAP[inst as string];
     if (!symbol) continue;
-    try {
-      const candles = await fetchCandles(symbol, 3600, 300);
-      if (candles.length) candleMap.set(inst as string, candles);
-    } catch (err) {
-      console.error(`1H candle fetch failed for ${inst}:`, err);
+
+    const needsH1 = pending.some((s: any) =>
+      s.instrument === inst &&
+      s.setup_type !== GEM_SETUP_TYPES.EURUSD_ZSCORE_M15_SHADOW
+    );
+    const needsM15 = pending.some((s: any) =>
+      s.instrument === inst &&
+      s.setup_type === GEM_SETUP_TYPES.EURUSD_ZSCORE_M15_SHADOW
+    );
+
+    if (needsH1) {
+      try {
+        const candles = await fetchCandles(symbol, 3600, 300);
+        if (candles.length) candleMap.set(inst as string, candles);
+      } catch (err) {
+        console.error(`1H candle fetch failed for ${inst}:`, err);
+      }
+    }
+
+    if (needsM15) {
+      try {
+        const candles = await fetchCandles(symbol, 900, 5000);
+        if (candles.length) m15CandleMap.set(inst as string, candles);
+      } catch (err) {
+        console.error(`M15 candle fetch failed for ${inst}:`, err);
+      }
     }
   }
-
 
   let updated = 0, won = 0, lost = 0;
 
@@ -1827,11 +1908,15 @@ async function checkOutcomes(supabase: any) {
 
       let outcome: string | null = null;
       let exitPrice = 0, pnlPips = 0;
+      let riskEntry = signal.effective_entry ?? signal.entry_price;
       let resolutionMethod: 'tick' | 'wick' = 'tick';
       let note = '';
       let closedAt = new Date().toISOString();
 
-      const candles = candleMap.get(signal.instrument);
+      const isM15Shadow = signal.setup_type === GEM_SETUP_TYPES.EURUSD_ZSCORE_M15_SHADOW;
+      const candles = isM15Shadow
+        ? m15CandleMap.get(signal.instrument)
+        : candleMap.get(signal.instrument);
 
       // ---- Preferred path: wick-based intrabar resolution over 1H OHLC ----
       if (candles?.length) {
@@ -1842,12 +1927,14 @@ async function checkOutcomes(supabase: any) {
           takeProfit1: signal.take_profit_1,
           takeProfit2: signal.take_profit_2,
           takeProfit3: signal.take_profit_3,
-          generatedAtEpoch: resolutionStartEpoch(signal.setup_type, Math.floor(new Date(signal.generated_at).getTime() / 1000)),
-          requiresFill: entryNeedsFill(signal.setup_type),
+          generatedAtEpoch: isM15Shadow
+            ? (signal.trigger_close_epoch ?? Math.ceil(Math.floor(new Date(signal.generated_at).getTime() / 1000) / 900) * 900)
+            : resolutionStartEpoch(signal.setup_type, Math.floor(new Date(signal.generated_at).getTime() / 1000)),
+          requiresFill: isM15Shadow ? false : entryNeedsFill(signal.setup_type),
           spread: getSpread(signal.instrument),
           spreadMultiplier: signal.spread_multiplier_applied ??
             appliedSpreadMultiplier(signal.instrument, signal.atr_percentile_at_entry ?? null),
-          maxHoldHours: maxHoldHours(signal.setup_type, signal.trade_type),
+          ...(!isM15Shadow ? (maxHoldBars(signal.setup_type) ? { maxHoldBars: maxHoldBars(signal.setup_type) } : { maxHoldHours: maxHoldHours(signal.setup_type, signal.trade_type) }) : {}),
         }, candles);
 
         if (intrabar.outcome && intrabar.exitPrice !== null) {
@@ -1855,15 +1942,16 @@ async function checkOutcomes(supabase: any) {
           exitPrice = intrabar.exitPrice;
           // P&L from the spread-adjusted fill, not the theoretical entry.
           const fill = intrabar.effectiveEntry;
+          riskEntry = fill;
           pnlPips = (direction === 'bullish' ? exitPrice - fill : fill - exitPrice) * pipMult;
           resolutionMethod = 'wick';
           if (intrabar.resolvedAtEpoch) closedAt = new Date(intrabar.resolvedAtEpoch * 1000).toISOString();
           const when = intrabar.resolvedAtEpoch
             ? new Date(intrabar.resolvedAtEpoch * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' GMT'
             : 'unknown time';
-          note = (intrabar.targetHit === 'TIME'
-            ? `Time exit: still open after the ${maxHoldHours(signal.setup_type, signal.trade_type)}h hold limit, closed at ${exitPrice} (${when})`
-            : `Intrabar (1H wick) resolution: ${intrabar.targetHit} hit first at ${exitPrice} (${when})`) +
+          note = (intrabar.targetHit === 'TIME' && !isM15Shadow
+            ? `Time exit: still open after the ${holdLimitLabel(signal.setup_type, signal.trade_type)} hold limit, closed at ${exitPrice} (${when})`
+            : `${isM15Shadow ? 'Intrabar (M15 wick)' : 'Intrabar (1H wick)'} resolution: ${intrabar.targetHit} hit first at ${exitPrice} (${when})`) +
             `; fill ${fill} after ${intrabar.spreadApplied} spread` +
             (intrabar.ambiguous ? ' — SL and TP inside same candle, resolved conservatively to SL' : '');
         }
@@ -1872,7 +1960,7 @@ async function checkOutcomes(supabase: any) {
         // Windows mirror the app's staleness thresholds (swing 24h, day 4h).
         // Expired setups are marked 'cancelled', never won/lost, so they can
         // never become phantom losses.
-        if (!intrabar.outcome && !intrabar.entryFilled) {
+        if (!isM15Shadow && !intrabar.outcome && !intrabar.entryFilled) {
           const windowMs = (signal.trade_type === 'day' ? 4 : 24) * 3600 * 1000;
           const ageMs = Date.now() - new Date(signal.generated_at).getTime();
           if (ageMs > windowMs) {
@@ -1893,7 +1981,7 @@ async function checkOutcomes(supabase: any) {
 
 
       if (outcome) {
-        const riskPips = Math.abs(signal.entry_price - signal.stop_loss) * pipMult;
+        const riskPips = Math.abs(riskEntry - signal.stop_loss) * pipMult;
         const rMultiple = riskPips > 0 ? pnlPips / riskPips : 0;
         const durationMs = new Date(closedAt).getTime() - new Date(signal.generated_at).getTime();
 
@@ -1933,28 +2021,52 @@ async function reresolveHistory(supabase: any, from: string, limit = 5000) {
   if (error) throw new Error(error.message);
   if (!rows?.length) return { scanned: 0, changed: 0, reset: 0, resolved: 0 };
 
-  const instruments = [...new Set(rows.map((s: any) => s.instrument))];
+  const m15SetupType = GEM_SETUP_TYPES.EURUSD_ZSCORE_M15_SHADOW;
+  const h1Rows = rows.filter((s: any) => s.setup_type !== m15SetupType);
+  const m15Rows = rows.filter((s: any) => s.setup_type === m15SetupType);
   const candleMap = new Map<string, CandleData[]>();
-  for (const inst of instruments) {
+  const m15CandleMap = new Map<string, CandleData[]>();
+
+  const h1Instruments = [...new Set(h1Rows.map((s: any) => s.instrument))];
+  for (const inst of h1Instruments) {
     const symbol = DERIV_SYMBOL_MAP[inst as string];
     if (!symbol) continue;
     try {
-      // 5000 x 1H ≈ 208 days of history.
       const candles = await fetchCandles(symbol, 3600, 5000);
       if (candles.length) candleMap.set(inst as string, candles);
     } catch (err) {
-      console.error(`re-resolve candle fetch failed for ${inst}:`, err);
+      console.error(`re-resolve 1H candle fetch failed for ${inst}:`, err);
+    }
+  }
+
+  const m15Instruments = [...new Set(m15Rows.map((s: any) => s.instrument))];
+  for (const inst of m15Instruments) {
+    const symbol = DERIV_SYMBOL_MAP[inst as string];
+    if (!symbol) continue;
+    try {
+      const candles = await fetchCandles(symbol, 900, 5000);
+      if (candles.length) m15CandleMap.set(inst as string, candles);
+    } catch (err) {
+      console.error(`re-resolve M15 candle fetch failed for ${inst}:`, err);
     }
   }
 
   let changed = 0, reset = 0, resolved = 0, scanned = 0;
 
   for (const signal of rows) {
-    const candles = candleMap.get(signal.instrument);
+    const isM15Shadow = signal.setup_type === m15SetupType;
+    const candles = isM15Shadow
+      ? m15CandleMap.get(signal.instrument)
+      : candleMap.get(signal.instrument);
     if (!candles?.length) continue;
+
     const genEpoch = Math.floor(new Date(signal.generated_at).getTime() / 1000);
-    // Candle window does not reach back to this signal — leave it untouched.
-    if (candles[0].epoch > genEpoch) continue;
+    const replayStartEpoch = isM15Shadow
+      ? (signal.trigger_close_epoch ?? Math.ceil(genEpoch / 900) * 900)
+      : resolutionStartEpoch(signal.setup_type, genEpoch);
+
+    // Do not replay records older than the available candle history.
+    if (candles[0].epoch > replayStartEpoch) continue;
     scanned++;
 
     const direction: 'bullish' | 'bearish' = signal.direction === 'bearish' ? 'bearish' : 'bullish';
@@ -1967,12 +2079,12 @@ async function reresolveHistory(supabase: any, from: string, limit = 5000) {
       takeProfit1: signal.take_profit_1,
       takeProfit2: signal.take_profit_2,
       takeProfit3: signal.take_profit_3,
-      generatedAtEpoch: resolutionStartEpoch(signal.setup_type, genEpoch),
-      requiresFill: entryNeedsFill(signal.setup_type),
+      generatedAtEpoch: replayStartEpoch,
+      requiresFill: isM15Shadow ? false : entryNeedsFill(signal.setup_type),
       spread: getSpread(signal.instrument),
       spreadMultiplier: signal.spread_multiplier_applied ??
         appliedSpreadMultiplier(signal.instrument, signal.atr_percentile_at_entry ?? null),
-      maxHoldHours: maxHoldHours(signal.setup_type, signal.trade_type),
+      ...(!isM15Shadow ? (maxHoldBars(signal.setup_type) ? { maxHoldBars: maxHoldBars(signal.setup_type) } : { maxHoldHours: maxHoldHours(signal.setup_type, signal.trade_type) }) : {}),
     }, candles);
 
     if (!intrabar.outcome || intrabar.exitPrice === null) {
@@ -1988,8 +2100,8 @@ async function reresolveHistory(supabase: any, from: string, limit = 5000) {
           effective_entry: intrabar.effectiveEntry,
           spread_applied: intrabar.spreadApplied,
           notes: intrabar.entryFilled
-            ? 'Re-resolved (fill-gated 1H wick replay): entry filled, no level touched yet — reset to pending'
-            : 'Re-resolved (fill-gated 1H wick replay): entry never filled — previous outcome was a phantom resolution',
+            ? `Re-resolved (${isM15Shadow ? 'M15' : 'fill-gated 1H'} wick replay): entry filled, no level touched yet — reset to pending`
+            : `Re-resolved (${isM15Shadow ? 'M15' : 'fill-gated 1H'} wick replay): entry never filled — previous outcome was a phantom resolution`,
         }).eq('id', signal.id);
         changed++; reset++;
       }
@@ -2019,7 +2131,7 @@ async function reresolveHistory(supabase: any, from: string, limit = 5000) {
       resolution_method: 'wick',
       effective_entry: fill,
       spread_applied: intrabar.spreadApplied,
-      notes: `Re-resolved (fill-gated 1H wick replay): ${intrabar.targetHit} hit first at ${exitPrice}; fill ${fill}` +
+      notes: `Re-resolved (${isM15Shadow ? "M15" : "fill-gated 1H"} wick replay): ${intrabar.targetHit} hit first at ${exitPrice}; fill ${fill}` +
         (intrabar.ambiguous ? ' — SL and TP in same candle, resolved to SL' : ''),
     }).eq('id', signal.id);
     changed++; resolved++;
@@ -2041,14 +2153,14 @@ Deno.serve(async (req) => {
 
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
-// SB_SECRET_KEY / SB_PUBLISHABLE_KEY are the project's new API keys (function secrets);
+// Uses the Supabase secret API key from function environment variables.
 // the legacy JWT keys are the fallback until they are disabled in the dashboard.
     const supabaseKey = (Deno.env.get('SB_SECRET_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'))!;
     const supabase = createClient(supabaseUrl, supabaseKey);
-    
+
     const body = await req.json().catch(() => ({}));
     const action = body.action || 'analyze';
-    
+
     if (action === 'check_outcomes') {
       const result = await checkOutcomes(supabase);
       return new Response(JSON.stringify({ success: true, ...result }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
@@ -2070,20 +2182,20 @@ Deno.serve(async (req) => {
 
     // Get all users with auto_engine_enabled
     const { data: userSettings } = await supabase.from('user_settings').select('*').eq('auto_engine_enabled', true);
-    
+
     if (!userSettings?.length) {
       return new Response(JSON.stringify({ success: true, message: 'No users with engine enabled', signals: 0 }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
     }
-    
+
     let totalSignals = 0;
     const errors: string[] = [];
-    
+
     for (const settings of userSettings) {
       if (settings.signals_paused) {
         console.log(`Signals paused for user ${settings.user_id}`);
         continue;
       }
-      
+
       const today = new Date().toISOString().split('T')[0];
       const { data: dailyPerf } = await supabase
         .from('daily_performance')
@@ -2091,7 +2203,7 @@ Deno.serve(async (req) => {
         .eq('user_id', settings.user_id)
         .eq('trade_date', today)
         .maybeSingle();
-      
+
       if (dailyPerf && dailyPerf.daily_pnl_percent <= -settings.max_daily_loss_percent) {
         console.log(`Daily loss limit hit for user ${settings.user_id}`);
         if (settings.auto_disable_on_drawdown) {
@@ -2099,18 +2211,18 @@ Deno.serve(async (req) => {
         }
         continue;
       }
-      
+
       if (dailyPerf && dailyPerf.signals_generated >= settings.max_trades_per_day) {
         console.log(`Max trades/day reached for user ${settings.user_id}`);
         continue;
       }
-      
+
       for (const instrument of ALL_INSTRUMENTS) {
         const isForex = FOREX_INSTRUMENTS.includes(instrument);
         const inKillZone = isInForexKillZone();
-        
+
         if (settings.notify_instruments?.length > 0 && !settings.notify_instruments.includes(instrument)) continue;
-        
+
         try {
           const symbol = DERIV_SYMBOL_MAP[instrument];
           let candidates: (SignalOutput | null)[];
@@ -2127,27 +2239,45 @@ Deno.serve(async (req) => {
               candidates = [smc ? { ...smc, setup_type: smcSetupTypeFor(instrument) } : null];
             }
           } else if (isForex) {
-            // Forex and gold: SMC CHoCH + FVG primary; if no setup, USD/JPY checks its Z-score gem.
-            // (The EUR/USD Z-score gem moved to the shadow list on 2026-11-04.)
+            // SMC is primary. EUR/USD Z-score and XAU/USD Asian Breakout are secondary.
             const fetches: Promise<CandleData[]>[] = [
-              // USD/JPY's Z-score gem reads the H4 EMA50, which needs a longer H4 window.
               fetchCandles(symbol, 14400, instrument === 'USD/JPY' ? 250 : 100),
               fetchCandles(symbol, 3600, 200),
             ];
+
             const fetched = await Promise.all(fetches);
             const fourHour = fetched[0];
             const oneHour = fetched[1];
-
             const nowEpoch = Math.floor(Date.now() / 1000);
+
             const smc = generateSmcSignal(instrument, fourHour, oneHour, nowEpoch);
             let gemSignal: SignalOutput | null = null;
-            // The GBP/JPY momentum gem is retired (it lost money on closed candles); GBP/JPY trades SMC only.
+
             if (!smc) {
               if (instrument === 'USD/JPY') {
                 const jpyGem = evaluateUsdJpyZScore(oneHour, fourHour, nowEpoch);
-                if (jpyGem) gemSignal = generateSelectiveGemSignal(jpyGem, oneHour, nowEpoch);
+                if (jpyGem) {
+                  gemSignal = generateSelectiveGemSignal(jpyGem, oneHour, nowEpoch);
+                }
+              } else if (instrument === 'EUR/USD') {
+                const daily = await fetchCandles(symbol, 86400, 400);
+
+                if (daily.length >= 200) {
+                  const eurGem = evaluateEurUsdZScore(daily, oneHour, nowEpoch);
+                  if (eurGem) {
+                    gemSignal = generateSelectiveGemSignal(eurGem, oneHour, nowEpoch);
+                  }
+                }
+              } else if (instrument === 'XAU/USD') {
+                const fifteenMin = await fetchCandles(symbol, 900, 120);
+                const xauGem = evaluateXauAsianBreakout(fifteenMin, nowEpoch);
+
+                if (xauGem) {
+                  gemSignal = generateSelectiveGemSignal(xauGem, oneHour, nowEpoch);
+                }
               }
             }
+
             candidates = [smc ?? gemSignal];
           } else {
             // Synthetics trade three rules: the V10 H4 star reversal and the BOOM1000 H4
@@ -2188,6 +2318,7 @@ Deno.serve(async (req) => {
                 .eq('user_id', settings.user_id)
                 .eq('instrument', signal.instrument)
                 .eq('setup_type', signal.setup_type)
+                .eq('shadow', false)
                 .gte('generated_at', new Date(signal.trigger_close_epoch * 1000).toISOString())
                 .limit(1);
               if (dupErr) { errors.push(`${instrument}: duplicate check failed - ${dupErr.message}`); continue; }
@@ -2200,6 +2331,7 @@ Deno.serve(async (req) => {
                 .eq('user_id', settings.user_id)
                 .eq('instrument', signal.instrument)
                 .eq('setup_type', signal.setup_type)
+                .eq('shadow', false)
                 .gte('generated_at', new Date(Date.now() - lookbackSeconds * 1000).toISOString())
                 .limit(1);
               if (dupErr) { errors.push(`${instrument}: duplicate check failed - ${dupErr.message}`); continue; }
@@ -2262,6 +2394,7 @@ Deno.serve(async (req) => {
                 confluence_score_max: signal.confluence_score_max,
                 outcome: 'pending',
                 engine_generated: true,
+                shadow: false,
                 session: new Date().getUTCHours() < 7 ? 'Asian' : new Date().getUTCHours() < 12 ? 'London' : new Date().getUTCHours() < 17 ? 'London/NY' : 'New York',
               })
               .select()
@@ -2292,9 +2425,9 @@ Deno.serve(async (req) => {
 
       if (settings.is_admin) await runShadowStrategies(supabase, settings, errors);
     }
-    
+
     const outcomeResult = await checkOutcomes(supabase);
-    
+
     return new Response(JSON.stringify({
       success: true,
       signals_generated: totalSignals,
@@ -2304,7 +2437,7 @@ Deno.serve(async (req) => {
       errors: errors.length > 0 ? errors : undefined,
       timestamp: new Date().toISOString(),
     }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
-    
+
   } catch (err) {
     console.error('Signal engine error:', err);
     return new Response(JSON.stringify({ success: false, error: err instanceof Error ? err.message : 'Unknown error' }), {
