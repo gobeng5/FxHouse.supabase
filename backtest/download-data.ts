@@ -16,6 +16,8 @@
  *   bun run .\backtest\download-data.ts .\backtest\data-candidates.json "US100,BTC/USD,XAG/USD,EUR/JPY,EUR/GBP,NZD/JPY"
  */
 
+import { rename, unlink } from 'node:fs/promises';
+
 const MAP: Record<string, string> = {
   'EUR/USD': 'frxEURUSD',
   'GBP/USD': 'frxGBPUSD',
@@ -77,6 +79,7 @@ const URL =
   'wss://api.derivws.com/trading/v1/options/ws/public';
 
 const OUTPUT = ARG_OUTPUT ?? './backtest/data.json';
+const CHECKPOINT = `${OUTPUT}.partial`;
 
 // 12 months ≈ 365 days.
 // We deliberately use a fixed UTC window so the backtest is reproducible.
@@ -86,29 +89,76 @@ const START_LIMIT =
 let ws: WebSocket | null = null;
 let requestId = 0;
 
-const pending = new Map<
-  number,
-  (value: any) => void
->();
+const pending = new Map<number, (value: any) => void>();
+const MAX_CONNECTION_ATTEMPTS = 6;
+const REQUEST_TIMEOUT_MS = 25_000;
+const CONNECT_TIMEOUT_MS = 15_000;
+const RATE_LIMIT_BASE_DELAY_MS = 10_000;
+const RATE_LIMIT_MAX_DELAY_MS = 60_000;
+const PAGE_REQUEST_DELAY_MS = 2_500;
+
+const RETRYABLE_CONNECTION_ERRORS = new Set([
+  'ServerClosing',
+  'Disconnect',
+  'ConnectionError',
+  'InternalServerError',
+]);
+
+// A shared cooldown applies to every subsequent history request.
+let rateLimitUntil = 0;
+let rateLimitStreak = 0;
+
+async function waitForRateLimitCooldown(): Promise<void> {
+  const remaining = rateLimitUntil - Date.now();
+  if (remaining > 0) {
+    console.log(`  Deriv rate-limit cooldown: ${(remaining / 1000).toFixed(1)}s`);
+    await Bun.sleep(remaining);
+  }
+}
+
+function applyRateLimitCooldown(): number {
+  rateLimitStreak += 1;
+  const base = Math.min(
+    RATE_LIMIT_BASE_DELAY_MS * 2 ** (rateLimitStreak - 1),
+    RATE_LIMIT_MAX_DELAY_MS
+  );
+  const delay = base + Math.floor(Math.random() * 1_500);
+  rateLimitUntil = Math.max(rateLimitUntil, Date.now() + delay);
+  return delay;
+}
+
+function closeConnection(): void {
+  const socket = ws;
+  ws = null;
+
+  // Release every request waiting on the connection being closed.
+  for (const [id, resolve] of pending) {
+    pending.delete(id);
+    resolve(null);
+  }
+
+  if (socket) {
+    try {
+      socket.close();
+    } catch {
+      // The connection is already closed.
+    }
+  }
+}
 
 async function connect(): Promise<void> {
-  if (ws && ws.readyState === 1) return;
+  if (ws?.readyState === WebSocket.OPEN) return;
 
-  ws = new WebSocket(URL);
+  // Do not leave a connecting or closing socket in place.
+  closeConnection();
 
-  pending.clear();
+  const socket = new WebSocket(URL);
+  ws = socket;
 
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
     try {
-      const message = JSON.parse(
-        event.data as string
-      );
-
-      const id = Number(
-        message.req_id ??
-        message.echo_req?.req_id
-      );
-
+      const message = JSON.parse(event.data as string);
+      const id = Number(message.req_id ?? message.echo_req?.req_id);
       const resolver = pending.get(id);
 
       if (resolver) {
@@ -116,120 +166,226 @@ async function connect(): Promise<void> {
         resolver(message);
       }
     } catch (error) {
-      console.error(
-        'Failed to parse WebSocket message:',
-        error
-      );
+      console.error('Failed to parse WebSocket message:', error);
     }
   };
 
-  ws.onclose = () => {
-    ws = null;
+  socket.onclose = () => {
+    if (ws === socket) ws = null;
+
+    // Requests on a closed socket must be retried on a new connection.
+    for (const [id, resolve] of pending) {
+      pending.delete(id);
+      resolve(null);
+    }
   };
 
-  ws.onerror = () => {
+  socket.onerror = () => {
+    // onclose performs pending-request cleanup and clears the active socket.
     try {
-      ws?.close();
-    } catch {}
-
-    ws = null;
+      socket.close();
+    } catch {
+      if (ws === socket) ws = null;
+    }
   };
 
   await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(
-        new Error(
-          'WebSocket connection timeout'
-        )
-      );
-    }, 15000);
-
-    ws!.onopen = () => {
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timeout);
-      resolve();
+      if (error) reject(error);
+      else resolve();
+    };
+
+    const timeout = setTimeout(() => {
+      finish(new Error(`WebSocket connection timeout after ${CONNECT_TIMEOUT_MS}ms`));
+      closeConnection();
+    }, CONNECT_TIMEOUT_MS);
+
+    socket.onopen = () => finish();
+    socket.onerror = () => {
+      finish(new Error('WebSocket connection error'));
+      try {
+        socket.close();
+      } catch {
+        if (ws === socket) ws = null;
+      }
+    };
+    socket.onclose = () => {
+      if (ws === socket) ws = null;
+      finish(new Error('WebSocket closed before connection was established'));
+      for (const [id, resolvePending] of pending) {
+        pending.delete(id);
+        resolvePending(null);
+      }
     };
   });
 }
 
-async function call(
-  payload: Record<string, unknown>
-): Promise<any> {
-  for (let attempt = 1; attempt <= 5; attempt++) {
+async function call(payload: Record<string, unknown>): Promise<any> {
+  let lastFailure = 'Unknown WebSocket failure';
+
+  for (let attempt = 1; attempt <= MAX_CONNECTION_ATTEMPTS; attempt++) {
+    await waitForRateLimitCooldown();
+
     try {
-      if (!ws || ws.readyState !== 1) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
         await connect();
       }
 
       const reqId = ++requestId;
+      const result = await new Promise<any>((resolve) => {
+        const timeout = setTimeout(() => {
+          pending.delete(reqId);
+          resolve(null);
+        }, REQUEST_TIMEOUT_MS);
 
-      const result = await new Promise<any>(
-        (resolve) => {
-          const timeout = setTimeout(() => {
-            pending.delete(reqId);
-            resolve(null);
-          }, 20000);
+        pending.set(reqId, (value) => {
+          clearTimeout(timeout);
+          resolve(value);
+        });
 
-          pending.set(reqId, (value) => {
-            clearTimeout(timeout);
-            resolve(value);
-          });
-
-          try {
-            ws!.send(
-              JSON.stringify({
-                ...payload,
-                req_id: reqId,
-              })
-            );
-          } catch {
+        try {
+          if (!ws || ws.readyState !== WebSocket.OPEN) {
             clearTimeout(timeout);
             pending.delete(reqId);
             resolve(null);
+            return;
           }
+          ws.send(JSON.stringify({ ...payload, req_id: reqId }));
+        } catch (error) {
+          clearTimeout(timeout);
+          pending.delete(reqId);
+          lastFailure = error instanceof Error ? error.message : String(error);
+          resolve(null);
         }
-      );
+      });
 
-      if (result) {
+      if (result && !result.error) {
+        // Clear the accumulated rate-limit backoff after a successful request.
+        rateLimitStreak = 0;
         return result;
       }
+
+      const errorCode = result?.error?.code;
+      if (errorCode === 'RateLimit') {
+        lastFailure = `RateLimit: ${result.error.message ?? 'Deriv rate limit reached'}`;
+        const delay = applyRateLimitCooldown();
+        console.warn(
+          `Deriv rate limit reached. Keeping the current connection and cooling down for ${(delay / 1000).toFixed(1)}s.`
+        );
+        // Rate limiting is an application-level response, not a dead socket.
+        // Do not reconnect. The next loop iteration waits for the shared cooldown.
+        continue;
+      }
+
+      if (errorCode && !RETRYABLE_CONNECTION_ERRORS.has(errorCode)) {
+        // Return ordinary API errors to the caller without retrying them.
+        return result;
+      }
+
+      lastFailure = errorCode
+        ? `${errorCode}: ${result.error.message ?? 'Deriv closed the request'}`
+        : `No response within ${REQUEST_TIMEOUT_MS}ms`;
+      console.warn(
+        `Deriv request attempt ${attempt}/${MAX_CONNECTION_ATTEMPTS} failed: ${lastFailure}`
+      );
     } catch (error) {
-      console.error(
-        `Request attempt ${attempt} failed:`,
-        error
+      lastFailure = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `Deriv connection attempt ${attempt}/${MAX_CONNECTION_ATTEMPTS} failed: ${lastFailure}`
       );
     }
 
-    try {
-      ws?.close();
-    } catch {}
+    // Only transport failures and server-closing errors invalidate the socket.
+    closeConnection();
 
-    ws = null;
-
-    await Bun.sleep(
-      Math.min(3000 * attempt, 10000)
-    );
+    if (attempt < MAX_CONNECTION_ATTEMPTS) {
+      const baseDelay = Math.min(1500 * 2 ** (attempt - 1), 20_000);
+      const jitter = Math.floor(Math.random() * 750);
+      const delay = baseDelay + jitter;
+      console.log(`  reconnecting in ${(delay / 1000).toFixed(1)}s...`);
+      await Bun.sleep(delay);
+    }
   }
 
-  return {};
+  throw new Error(
+    `Deriv request failed after ${MAX_CONNECTION_ATTEMPTS} connection attempts: ${lastFailure}`
+  );
+}
+
+function cleanCandles(candles: Candle[]): Candle[] {
+  const byEpoch = new Map<number, Candle>();
+
+  for (const candle of candles) {
+    if (
+      Number.isFinite(candle.epoch) &&
+      Number.isFinite(candle.open) &&
+      Number.isFinite(candle.high) &&
+      Number.isFinite(candle.low) &&
+      Number.isFinite(candle.close) &&
+      candle.epoch > 0
+    ) {
+      byEpoch.set(candle.epoch, candle);
+    }
+  }
+
+  return [...byEpoch.values()].sort((a, b) => a.epoch - b.epoch);
+}
+
+function isSeriesComplete(candles: Candle[]): boolean {
+  const COVERAGE_TOLERANCE_SECONDS = 60;
+
+  return (
+    candles.length > 0 &&
+    candles[0].epoch <= START_LIMIT + COVERAGE_TOLERANCE_SECONDS
+  );
+}
+
+async function saveCheckpoint(): Promise<void> {
+  const temporaryPath = `${CHECKPOINT}.tmp`;
+  await Bun.write(temporaryPath, JSON.stringify(data, null, 2));
+  await rename(temporaryPath, CHECKPOINT);
 }
 
 async function downloadSeries(
   instrument: string,
   symbol: string,
-  granularity: number
+  granularity: number,
+  timeframeKey: Timeframe['key'],
+  existingCandles: Candle[]
 ): Promise<Candle[]> {
-  const output: Candle[] = [];
+  let output = cleanCandles(existingCandles);
 
-  let end: number | string = 'latest';
+  if (isSeriesComplete(output)) {
+    console.log(
+      `\\n${instrument} | ${granularity}s already complete: ${output.length} candles. Skipping.`
+    );
+    return output;
+  }
+
+  // Continue from the oldest saved candle. For a new series, start at latest.
+  let end: number | string =
+    output.length > 0 ? output[0].epoch - 1 : 'latest';
+
+  let page = 0;
 
   console.log(
-    `\n${instrument} | ${granularity}s`
+    `\\n${instrument} | ${granularity}s` +
+    (output.length > 0
+      ? ` | resuming with ${output.length} saved candles`
+      : ' | starting fresh')
   );
 
-  for (let page = 1; page <= 100; page++) {
+  while (page < 100) {
+    page += 1;
     let response: any = null;
 
-    for (let retry = 1; retry <= 5; retry++) {
+    // Retry empty history pages separately. API errors and connection recovery
+    // are handled by call(), so this loop cannot multiply their retry counts.
+    for (let emptyRetry = 1; emptyRetry <= 3; emptyRetry++) {
       response = await call({
         ticks_history: symbol,
         style: 'candles',
@@ -241,24 +397,9 @@ async function downloadSeries(
         // (MarketIsClosed) for forex at weekends, which failed the Sunday research run.
       });
 
-      if (
-        response?.candles &&
-        response.candles.length > 0
-      ) {
-        break;
-      }
-
-      const code =
-        response?.error?.code ??
-        'NO_CANDLES';
-
-      console.log(
-        `  page ${page}: retry ${retry} (${code})`
-      );
-
-      await Bun.sleep(
-        Math.min(5000 * retry, 20000)
-      );
+      if (response?.error || response?.candles?.length) break;
+      console.log(`  page ${page}: empty response, retry ${emptyRetry}/3`);
+      if (emptyRetry < 3) await Bun.sleep(3_000 * emptyRetry);
     }
 
     if (response?.error) {
@@ -284,53 +425,60 @@ async function downloadSeries(
       break;
     }
 
-    output.unshift(...candles);
+    const previousOldestEpoch = output[0]?.epoch;
 
-    const firstEpoch =
-      candles[0].epoch;
-
-    console.log(
-      `  page ${page}: +${candles.length} candles`
+    const pageOldestEpoch = Math.min(
+      ...candles.map((candle) => candle.epoch)
     );
 
-    if (firstEpoch <= START_LIMIT) {
+    if (
+      previousOldestEpoch !== undefined &&
+      pageOldestEpoch >= previousOldestEpoch
+    ) {
+      throw new Error(
+        `${instrument} ${timeframeKey}: historical pagination made no progress. ` +
+        `Previous oldest: ${previousOldestEpoch}, ` +
+        `new page oldest: ${pageOldestEpoch}. ` +
+        `Checkpoint preserved at ${CHECKPOINT}.`
+      );
+    }
+
+    output = cleanCandles([...candles, ...output]);
+
+    console.log(
+      `  page ${page}: +${candles.length} candles, total ${output.length}`
+    );
+
+    // Persist every successful page so an interruption loses at most one
+    // in-flight request, not the entire timeframe.
+    data[instrument][timeframeKey] = output;
+    await saveCheckpoint();
+    console.log(`  page checkpoint saved: ${CHECKPOINT}`);
+
+    if (pageOldestEpoch <= START_LIMIT + 60) {
       break;
     }
 
-    end = firstEpoch - 1;
+    end = pageOldestEpoch - 1;
 
     // Stay comfortably below API rate limits.
-    await Bun.sleep(1200);
+    await Bun.sleep(PAGE_REQUEST_DELAY_MS);
   }
 
-  // Remove duplicates.
-  const seen = new Set<number>();
-
-  const cleaned = output
-    .filter((candle) => {
-      if (
-        candle.epoch < START_LIMIT
-      ) {
-        return false;
-      }
-
-      if (seen.has(candle.epoch)) {
-        return false;
-      }
-
-      seen.add(candle.epoch);
-      return true;
-    })
-    .sort(
-      (a, b) =>
-        a.epoch - b.epoch
+  if (!isSeriesComplete(output)) {
+    throw new Error(
+      `${instrument} ${timeframeKey} is still incomplete. ` +
+      `Oldest saved epoch: ${output[0]?.epoch ?? 'none'}, ` +
+      `required start epoch: ${START_LIMIT}. ` +
+      `Checkpoint preserved at ${CHECKPOINT}.`
     );
+  }
 
   console.log(
-    `  TOTAL: ${cleaned.length} candles`
+    `  TOTAL: ${output.length} candles`
   );
 
-  return cleaned;
+  return output;
 }
 
 type InstrumentData = {
@@ -344,6 +492,44 @@ const data: Record<
   string,
   InstrumentData
 > = {};
+
+// Load the existing checkpoint before downloading. Older checkpoints might
+// contain only completed timeframe keys, so normalize each instrument.
+if (await Bun.file(CHECKPOINT).exists()) {
+  try {
+    const saved = JSON.parse(await Bun.file(CHECKPOINT).text()) as
+      Record<string, Partial<InstrumentData>>;
+
+    for (const [instrument, savedSeries] of Object.entries(saved)) {
+      if (!savedSeries || typeof savedSeries !== 'object') continue;
+
+      data[instrument] = {
+        m15: cleanCandles(savedSeries.m15 ?? []),
+        h1: cleanCandles(savedSeries.h1 ?? []),
+        h4: cleanCandles(savedSeries.h4 ?? []),
+        d1: cleanCandles(savedSeries.d1 ?? []),
+      };
+    }
+
+    console.log(`Loaded existing checkpoint: ${CHECKPOINT}`);
+  } catch (error) {
+    throw new Error(
+      `Cannot read checkpoint ${CHECKPOINT}. ` +
+      `The file was left untouched. ${String(error)}`
+    );
+  }
+}
+
+// Ensure every selected instrument has all four timeframe arrays.
+for (const instrument of Object.keys(SELECTED)) {
+  const existing = data[instrument];
+  data[instrument] = {
+    m15: existing?.m15 ?? [],
+    h1: existing?.h1 ?? [],
+    h4: existing?.h4 ?? [],
+    d1: existing?.d1 ?? [],
+  };
+}
 
 console.log(
   '=========================================='
@@ -377,21 +563,32 @@ for (const [instrument, symbol] of Object.entries(
     `==========================================`
   );
 
-  const result = {} as InstrumentData;
-
   for (const timeframe of TIMEFRAMES) {
-    result[timeframe.key] =
+    const existingCandles = data[instrument][timeframe.key];
+
+    if (isSeriesComplete(existingCandles)) {
+      console.log(
+        `\\n${timeframe.key.toUpperCase()} already complete ` +
+        `(${existingCandles.length} candles). Skipping.`
+      );
+      continue;
+    }
+
+    data[instrument][timeframe.key] =
       await downloadSeries(
         instrument,
         symbol,
-        timeframe.granularity
+        timeframe.granularity,
+        timeframe.key,
+        existingCandles
       );
+
+    await saveCheckpoint();
+    console.log(`  timeframe checkpoint saved: ${CHECKPOINT}`);
 
     // Small pause between timeframes.
     await Bun.sleep(1500);
   }
-
-  data[instrument] = result;
 }
 
 // Validate every instrument.
@@ -402,20 +599,34 @@ for (const [instrument, series] of Object.entries(
     const candles =
       series[timeframe.key];
 
-    if (!candles.length) {
+    if (!candles.length || !isSeriesComplete(candles)) {
       throw new Error(
-        `REFUSING TO SAVE: ${instrument} ` +
-        `${timeframe.key} has no candles`
+        `REFUSING TO SAVE: ${instrument} ${timeframe.key} ` +
+        `does not cover the requested 365-day window`
       );
     }
   }
 }
 
-// Ensure output directory exists.
-await Bun.write(
-  OUTPUT,
-  JSON.stringify(data, null, 2)
-);
+// Keep the final research data window identical to the original downloader.
+// The checkpoint retains the page crossing START_LIMIT for resume detection,
+// while the final output excludes candles older than the requested window.
+const finalData: Record<string, InstrumentData> = {};
+for (const [instrument, series] of Object.entries(data)) {
+  finalData[instrument] = {
+    m15: series.m15.filter((candle) => candle.epoch >= START_LIMIT),
+    h1: series.h1.filter((candle) => candle.epoch >= START_LIMIT),
+    h4: series.h4.filter((candle) => candle.epoch >= START_LIMIT),
+    d1: series.d1.filter((candle) => candle.epoch >= START_LIMIT),
+  };
+}
+
+// Write a separate final file, leaving the resumable checkpoint intact until
+// the final dataset has been safely promoted.
+const finalTemporaryPath = `${OUTPUT}.tmp`;
+await Bun.write(finalTemporaryPath, JSON.stringify(finalData, null, 2));
+await rename(finalTemporaryPath, OUTPUT);
+await unlink(CHECKPOINT).catch(() => {});
 
 // Summary.
 console.log(
@@ -447,10 +658,3 @@ try {
 console.log(
   `\nSaved raw candle data to: ${OUTPUT}`
 );
-
-
-
-
-
-
-
